@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="390" viewBox="0 0 960 390" role="img" aria-label="local-ai-audit — terminal">
+<rect width="960" height="100%" fill="#0d0a20"/>
+<rect x="24" y="24" width="912" height="342" rx="18" fill="#12121c" stroke="#5a46c8" stroke-width="2"/>
+<circle cx="52" cy="52" r="8" fill="#ff5f56"/><circle cx="80" cy="52" r="8" fill="#ffbd2e"/><circle cx="108" cy="52" r="8" fill="#27c93f"/>
+<text x="140" y="59" font-family="monospace" font-size="17" fill="#aaaac8">local-ai-audit — terminal</text>
+<text x="48" y="112" font-family="monospace" font-size="19" fill="#e8e8f5">$ local-ai-audit scan</text>
+<text x="48" y="146" font-family="monospace" font-size="19" fill="#f87171">  verdict: EXPOSED   risk score: 25/100</text>
+<text x="48" y="180" font-family="monospace" font-size="19" fill="#f87171">  0.0.0.0:11434  Ollama  [EXPOSED beyond localhost]</text>
+<text x="48" y="214" font-family="monospace" font-size="19" fill="#4ade80">  127.0.0.1:8080  llama.cpp  [localhost only]</text>
+<text x="48" y="248" font-family="monospace" font-size="19" fill="#facc15">  fix: bind 127.0.0.1, or firewall/VPN + auth</text>
+<text x="48" y="300" font-family="sans-serif" font-size="22" font-weight="bold" fill="#a3e635">Your local AI is only local on localhost. / 绑定本机才算本地。</text></svg>

@@ -4,6 +4,8 @@ English | [简体中文](README.zh-CN.md)
 
 **Your local AI is only local if it is bound to localhost. Check in one command.**
 
+![local-ai-audit — terminal](assets/demo.svg)
+
 `local-ai-audit` is a small, dependency-free, **read-only** exposure check for
 the services people run on 8/16 GB GPUs. Ollama, ComfyUI, llama.cpp server,
 LM Studio and friends mostly ship with **no built-in authentication** — safe

@@ -4,6 +4,8 @@
 
 **本地 AI 只有绑定 localhost 才算本地。一条命令查清楚。**
 
+![local-ai-audit — terminal](assets/demo.svg)
+
 `local-ai-audit` 是一个小巧、零依赖、**只读**的暴露面体检工具，面向在
 8/16 GB 显卡上跑本地 AI 的用户。Ollama、ComfyUI、llama.cpp server、
 LM Studio 这些服务大多**没有内置鉴权**——绑在 `127.0.0.1` 上很安全，
