@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "local-ai-audit"
+version = "0.1.0"
+description = "Read-only exposure audit for local AI services (Ollama, llama.cpp, ComfyUI, LM Studio) — 本地 AI 服务暴露面只读体检"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+keywords = ["local-llm", "ollama", "comfyui", "llama-cpp", "ai-security", "exposure-audit", "16gb-gpu"]
+classifiers = [
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Topic :: Security",
+]
+
+[project.scripts]
+local-ai-audit = "local_ai_audit.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

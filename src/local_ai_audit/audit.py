@@ -1,0 +1,707 @@
+"""Read-only exposure audit for local AI services.
+
+Nothing here changes system state: listening sockets are enumerated from
+/proc or read-only netstat/ss output, environment variables are read,
+config files are read as text, and the optional probe is a single HTTP
+GET to 127.0.0.1 on a known local-AI port. No service is contacted over
+the network by default, and no credentials are ever sent or printed.
+"""
+from __future__ import annotations
+
+import ipaddress
+import os
+import re
+import socket
+import subprocess
+import urllib.error
+import urllib.request
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+
+# port -> (service name, exposed severity, note key)
+KNOWN_SERVICES: dict[int, tuple[str, str]] = {
+    11434: ("Ollama", "high"),               # no built-in auth
+    8080: ("llama.cpp server / LocalAI", "high"),  # api-key optional
+    8188: ("ComfyUI", "critical"),           # workflows/nodes = code exec
+    1234: ("LM Studio", "high"),
+    1337: ("Jan", "high"),
+    5000: ("text-generation-webui API", "high"),
+    5001: ("KoboldCpp", "high"),
+    7860: ("Gradio / Stable Diffusion WebUI", "critical"),
+    8000: ("vLLM", "high"),                  # api-key optional
+    3000: ("Open WebUI", "medium"),          # normally has auth
+    8888: ("Jupyter", "critical"),           # code exec if tokenless
+    9090: ("InvokeAI", "high"),
+}
+
+SEVERITY_POINTS = {"critical": 40, "high": 25, "medium": 10, "low": 3, "info": 0}
+_SEVERITY_ORDER = ["info", "low", "medium", "high", "critical"]
+
+
+def _downgrade(severity: str, steps: int = 1) -> str:
+    idx = max(0, _SEVERITY_ORDER.index(severity) - steps)
+    return _SEVERITY_ORDER[idx]
+
+
+@dataclass
+class Listener:
+    address: str
+    port: int
+    family: str = "ipv4"
+    pid: int | None = None
+    process: str | None = None
+
+    @property
+    def service(self) -> str | None:
+        known = KNOWN_SERVICES.get(self.port)
+        return known[0] if known else None
+
+    @property
+    def scope(self) -> str:
+        """loopback | all-interfaces | lan | public | other"""
+        if self.address in ("*", ""):
+            return "all-interfaces"
+        try:
+            ip = ipaddress.ip_address(self.address)
+        except ValueError:
+            return "other"
+        if ip.is_unspecified:
+            return "all-interfaces"
+        if ip.is_loopback:
+            return "loopback"
+        # Explicit RFC1918 / link-local / ULA ranges: ip.is_private also
+        # matches documentation ranges, which must count as public here.
+        lan_networks = ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16",
+                        "169.254.0.0/16", "fc00::/7", "fe80::/10")
+        if any(ip in ipaddress.ip_network(net) for net in lan_networks
+               if ip.version == ipaddress.ip_network(net).version):
+            return "lan"
+        return "public"
+
+
+@dataclass
+class Finding:
+    rule: str
+    severity: str
+    category: str
+    message_en: str
+    message_zh: str
+    fix_en: str = ""
+    fix_zh: str = ""
+    evidence: str = ""
+    service: str | None = None
+    port: int | None = None
+
+    def to_dict(self, lang: str = "en") -> dict:
+        d = asdict(self)
+        d["message"] = self.message_zh if lang == "zh" else self.message_en
+        d["fix"] = self.fix_zh if lang == "zh" else self.fix_en
+        return d
+
+
+@dataclass
+class AuditResult:
+    verdict: str  # OK | WARNING | EXPOSED | INCOMPLETE
+    risk_score: int
+    listeners: list[Listener] = field(default_factory=list)
+    findings: list[Finding] = field(default_factory=list)
+    probes: list[dict] = field(default_factory=list)
+    incomplete: bool = False
+    incomplete_reason: str = ""
+
+    def exit_code(self) -> int:
+        return {"OK": 0, "WARNING": 1, "EXPOSED": 2, "INCOMPLETE": 3}[self.verdict]
+
+    def to_dict(self, lang: str = "en") -> dict:
+        return {
+            "verdict": self.verdict,
+            "risk_score": self.risk_score,
+            "incomplete": self.incomplete,
+            "incomplete_reason": self.incomplete_reason,
+            "listeners": [
+                {**asdict(l), "service": l.service, "scope": l.scope}
+                for l in self.listeners
+            ],
+            "findings": [f.to_dict(lang) for f in self.findings],
+            "probes": self.probes,
+        }
+
+
+# --------------------------------------------------------------------------
+# Listening-socket enumeration (read-only)
+# --------------------------------------------------------------------------
+
+def _proc_ipv4(hex_ip: str) -> str:
+    raw = bytes.fromhex(hex_ip)
+    return socket.inet_ntoa(raw[::-1])
+
+
+def _proc_ipv6(hex_ip: str) -> str:
+    raw = b"".join(bytes.fromhex(hex_ip[i:i + 8])[::-1] for i in range(0, 32, 8))
+    return socket.inet_ntop(socket.AF_INET6, raw)
+
+
+def parse_proc_net(text: str, family: str) -> list[Listener]:
+    """Parse /proc/net/tcp or tcp6 content; state 0A == LISTEN."""
+    out: list[Listener] = []
+    for line in text.splitlines()[1:]:
+        parts = line.split()
+        if len(parts) < 4 or parts[3] != "0A":
+            continue
+        hex_ip, _, hex_port = parts[1].partition(":")
+        try:
+            port = int(hex_port, 16)
+            address = _proc_ipv6(hex_ip) if family == "ipv6" else _proc_ipv4(hex_ip)
+        except (ValueError, OSError):
+            continue
+        out.append(Listener(address=address, port=port, family=family))
+    return out
+
+
+_WIN_NETSTAT = re.compile(
+    r"^\s*TCP\s+(\S+):(\d+)\s+\S+\s+LISTENING\s+(\d+)", re.IGNORECASE | re.MULTILINE
+)
+
+
+def parse_netstat_windows(text: str) -> list[Listener]:
+    out = []
+    for addr, port, pid in _WIN_NETSTAT.findall(text):
+        addr = addr.strip("[]")
+        family = "ipv6" if ":" in addr else "ipv4"
+        out.append(Listener(addr, int(port), family, pid=int(pid)))
+    return out
+
+
+_SS_LINE = re.compile(
+    r"^LISTEN\s+\d+\s+\d+\s+(\S+):(\d+)\s+\S+(?:\s+users:\(\(\"([^\"]+)\",pid=(\d+))?",
+    re.MULTILINE,
+)
+
+
+def parse_ss(text: str) -> list[Listener]:
+    out = []
+    for addr, port, proc, pid in _SS_LINE.findall(text):
+        addr = addr.strip("[]")
+        family = "ipv6" if ":" in addr else "ipv4"
+        out.append(Listener(addr, int(port), family,
+                            pid=int(pid) if pid else None,
+                            process=proc or None))
+    return out
+
+
+_UNIX_NETSTAT = re.compile(
+    r"^tcp[46]?\s+\d+\s+\d+\s+(\S+)[.:](\d+)\s+\S+\s+LISTEN", re.MULTILINE
+)
+
+
+def parse_netstat_unix(text: str) -> list[Listener]:
+    out = []
+    for addr, port in _UNIX_NETSTAT.findall(text):
+        if addr == "*":
+            addr = "0.0.0.0"
+        family = "ipv6" if ":" in addr else "ipv4"
+        out.append(Listener(addr, int(port), family))
+    return out
+
+
+def enumerate_listeners() -> list[Listener]:
+    """Enumerate listening TCP sockets without changing anything.
+
+    Raises RuntimeError if no read-only source is available.
+    """
+    proc_tcp = Path("/proc/net/tcp")
+    if proc_tcp.exists():
+        listeners: list[Listener] = []
+        for name, family in (("tcp", "ipv4"), ("tcp6", "ipv6")):
+            path = Path(f"/proc/net/{name}")
+            if path.exists():
+                listeners += parse_proc_net(
+                    path.read_text(errors="replace"), family)
+        return _dedupe(listeners)
+
+    for cmd, parser in (
+        (["ss", "-tlnp"], parse_ss),
+        (["netstat", "-ano"], parse_netstat_windows),
+        (["netstat", "-an"], parse_netstat_unix),
+    ):
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        if proc.returncode == 0 and proc.stdout:
+            parsed = parser(proc.stdout)
+            if parsed:
+                return _dedupe(parsed)
+    raise RuntimeError("no read-only socket source available (/proc, ss, netstat)")
+
+
+def _dedupe(listeners: list[Listener]) -> list[Listener]:
+    seen: dict[tuple[str, int], Listener] = {}
+    for listener in listeners:
+        seen.setdefault((listener.address, listener.port), listener)
+    return sorted(seen.values(), key=lambda l: (l.port, l.address))
+
+
+# --------------------------------------------------------------------------
+# Listener evaluation
+# --------------------------------------------------------------------------
+
+_FIX_BIND_EN = ("Bind it to 127.0.0.1 only (e.g. host 127.0.0.1), or put it "
+                "behind a firewall/VPN and enable its API key/auth if it has one.")
+_FIX_BIND_ZH = "只绑定 127.0.0.1（如 host 设为 127.0.0.1），或放到防火墙/VPN 后面并开启它自带的 API key/鉴权。"
+
+
+def evaluate_listeners(listeners: list[Listener],
+                       all_ports: bool = False) -> list[Finding]:
+    findings: list[Finding] = []
+    for listener in listeners:
+        known = KNOWN_SERVICES.get(listener.port)
+        if known is None and not all_ports:
+            continue
+        scope = listener.scope
+        if scope == "loopback":
+            continue  # local only: the safe default, listed but not a finding
+        name = known[0] if known else f"unknown service on port {listener.port}"
+        name_zh = known[0] if known else f"端口 {listener.port} 上的未知服务"
+        base = known[1] if known else "low"
+        if scope == "public":
+            severity = "critical"
+        elif scope == "lan":
+            severity = _downgrade(base)
+        else:  # all-interfaces / other
+            severity = base
+        scope_en = {"all-interfaces": "all network interfaces (0.0.0.0/::)",
+                    "lan": "a LAN address", "public": "a public address",
+                    "other": "a non-loopback address"}[scope]
+        scope_zh = {"all-interfaces": "所有网卡（0.0.0.0/::）",
+                    "lan": "局域网地址", "public": "公网地址",
+                    "other": "非回环地址"}[scope]
+        findings.append(Finding(
+            rule="exposed-port",
+            severity=severity,
+            category="port",
+            service=name,
+            port=listener.port,
+            evidence=f"{listener.address}:{listener.port}",
+            message_en=(f"{name} is listening on {scope_en} "
+                        f"({listener.address}:{listener.port}), not just localhost. "
+                        "Anyone who can reach that address can use it; most local-AI "
+                        "services have no built-in authentication."),
+            message_zh=(f"{name_zh} 正在监听{scope_zh}"
+                        f"（{listener.address}:{listener.port}），不只是本机。"
+                        "能连到这个地址的人就能用它；多数本地 AI 服务没有内置鉴权。"),
+            fix_en=_FIX_BIND_EN,
+            fix_zh=_FIX_BIND_ZH,
+        ))
+    return findings
+
+
+# --------------------------------------------------------------------------
+# Environment variables
+# --------------------------------------------------------------------------
+
+ENV_RULES: dict[str, tuple[str, str]] = {
+    # var -> (service, kind)  kind: host | origins
+    "OLLAMA_HOST": ("Ollama", "host"),
+    "OLLAMA_ORIGINS": ("Ollama", "origins"),
+    "LLAMA_ARG_HOST": ("llama.cpp server", "host"),
+    "LLAMA_HOST": ("llama.cpp server", "host"),
+    "LM_STUDIO_HOST": ("LM Studio", "host"),
+    "COMFYUI_HOST": ("ComfyUI", "host"),
+    "VLLM_HOST": ("vLLM", "host"),
+    "GRADIO_SERVER_NAME": ("Gradio", "host"),
+    "JUPYTER_HOST": ("Jupyter", "host"),
+}
+
+_ALL_INTERFACES = ("0.0.0.0", "::", "*", "[::]")
+
+
+def evaluate_env(env: dict[str, str] | None = None) -> list[Finding]:
+    env = os.environ if env is None else env
+    findings: list[Finding] = []
+    for var, (service, kind) in ENV_RULES.items():
+        value = (env.get(var) or "").strip()
+        if not value:
+            continue
+        if kind == "host" and any(value == a or value.startswith(a + ":")
+                                  for a in _ALL_INTERFACES):
+            findings.append(Finding(
+                rule="env-bind-all", severity="high", category="env",
+                service=service, evidence=f"{var}={value}",
+                message_en=(f"{var}={value} tells {service} to listen on all "
+                            "network interfaces."),
+                message_zh=f"{var}={value} 会让 {service} 监听所有网卡。",
+                fix_en=f"Set {var} to 127.0.0.1 (or unset it) unless you "
+                       "deliberately serve other machines.",
+                fix_zh=f"把 {var} 改为 127.0.0.1（或删掉），除非你确实要给其他机器提供服务。",
+            ))
+        elif kind == "origins" and value == "*":
+            findings.append(Finding(
+                rule="env-cors-wildcard", severity="medium", category="env",
+                service=service, evidence=f"{var}=*",
+                message_en=(f"{var}=* lets any website call {service} from the "
+                            "browser (CORS wildcard)."),
+                message_zh=f"{var}=* 允许任何网站从浏览器调用 {service}（CORS 通配）。",
+                fix_en=f"Restrict {var} to the exact origins you use.",
+                fix_zh=f"把 {var} 限制为你实际使用的来源。",
+            ))
+    return findings
+
+
+# --------------------------------------------------------------------------
+# Config-file scanning (read-only, secrets redacted)
+# --------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class ConfigRule:
+    rule: str
+    severity: str
+    pattern: re.Pattern
+    message_en: str
+    message_zh: str
+    fix_en: str
+    fix_zh: str
+
+
+def _rule(rule, severity, pattern, en, zh, fix_en, fix_zh):
+    return ConfigRule(rule, severity, re.compile(pattern, re.IGNORECASE),
+                      en, zh, fix_en, fix_zh)
+
+
+CONFIG_RULES: list[ConfigRule] = [
+    _rule("config-bind-all", "high",
+          r"(host|server_name|listen|bind|address)\s*[:=]\s*[\"']?(0\.0\.0\.0|::|\*)",
+          "Config binds a service to all network interfaces.",
+          "配置文件把服务绑定到了所有网卡。",
+          "Use 127.0.0.1 unless other machines must reach it.",
+          "改用 127.0.0.1，除非其他机器确实需要访问。"),
+    _rule("config-listen-flag", "high",
+          r"--listen(?:\s*=\s*(?!127\.0\.0\.1)|\s+(?!127\.0\.0\.1)|\s*$)",
+          "A bare --listen flag (ComfyUI style) listens on all interfaces.",
+          "裸 --listen 参数（ComfyUI 风格）会监听所有网卡。",
+          "Drop --listen, or use --listen 127.0.0.1.",
+          "去掉 --listen，或改成 --listen 127.0.0.1。"),
+    _rule("config-gradio-share", "high",
+          r"share\s*=\s*True",
+          "Gradio share=True creates a public tunnel URL to this app.",
+          "Gradio share=True 会给这个应用开一个公网隧道链接。",
+          "Set share=False; use your own VPN/reverse proxy if you need remote access.",
+          "设为 share=False；需要远程访问时用自己的 VPN/反向代理。"),
+    _rule("config-cors-wildcard", "medium",
+          r"(allow_origins|cors|origins)[^\n]*(\[\"?\*\"?\]|=\s*[\"']\*[\"']|--[a-z-]*cors[a-z-]*\s+\*)",
+          "CORS wildcard lets any website call this service from a browser.",
+          "CORS 通配允许任何网站从浏览器调用这个服务。",
+          "List the exact origins you use instead of *.",
+          "列出你实际使用的来源，不要用 *。"),
+    _rule("config-auth-disabled", "high",
+          r"(auth|authentication|enable_auth|require_auth)\s*[:=]\s*(false|no|off|none|\"\"|'')",
+          "Authentication appears to be disabled in config.",
+          "配置文件里鉴权似乎被关掉了。",
+          "Enable auth / set an API key, especially if the port is reachable.",
+          "开启鉴权/设置 API key，尤其是端口能被别人连到时。"),
+    _rule("config-jupyter-no-token", "critical",
+          r"(token|password)\s*=\s*(\"\"|'')",
+          "Empty Jupyter token/password means anyone who reaches it can run code.",
+          "Jupyter token/密码为空，能连上的人就能执行代码。",
+          "Set a token/password and bind to 127.0.0.1.",
+          "设置 token/密码，并绑定 127.0.0.1。"),
+    _rule("config-plaintext-secret", "medium",
+          r"(api[_-]?key|secret|token|password)\s*[:=]\s*[\"']?[A-Za-z0-9_\-]{12,}",
+          "A plaintext secret is stored in this config file (value redacted).",
+          "配置文件里存了明文密钥（值已脱敏）。",
+          "Move secrets to environment variables; rotate this one if the file was shared.",
+          "把密钥移到环境变量；如果文件分享过，轮换这个密钥。"),
+]
+
+_SECRET_LINE = re.compile(
+    r"^(\s*[\w.\-]*(?:api[_-]?key|secret|token|password)[\w.\-]*\s*[:=]\s*).*$",
+    re.IGNORECASE)
+_BEARER = re.compile(r"(bearer\s+)[A-Za-z0-9._\-]+", re.IGNORECASE)
+
+
+def redact(line: str) -> str:
+    line = _SECRET_LINE.sub(r"\1***redacted***", line.strip())
+    line = _BEARER.sub(r"\1***redacted***", line)
+    return line[:160]
+
+
+def scan_config_text(text: str, source: str) -> list[Finding]:
+    findings: list[Finding] = []
+    for lineno, line in enumerate(text.splitlines(), 1):
+        stripped = line.strip()
+        if not stripped or stripped.startswith(("#", "//", ";")):
+            continue
+        for rule in CONFIG_RULES:
+            if rule.pattern.search(line):
+                # empty-token rule and plaintext-secret rule are mutually
+                # exclusive by construction; keep first match per rule/line
+                findings.append(Finding(
+                    rule=rule.rule, severity=rule.severity, category="config",
+                    message_en=rule.message_en, message_zh=rule.message_zh,
+                    fix_en=rule.fix_en, fix_zh=rule.fix_zh,
+                    evidence=f"{source}:{lineno}: {redact(line)}",
+                ))
+    return findings
+
+
+def scan_config_file(path: str | Path) -> list[Finding]:
+    path = Path(path)
+    text = path.read_text(errors="replace")
+    return scan_config_text(text, str(path))
+
+
+# --------------------------------------------------------------------------
+# ComfyUI-Easy-Use version check (CVE-2026-155917, read-only)
+# --------------------------------------------------------------------------
+# Affected: 1.3.6 through 1.4.2. The fix landed on upstream main
+# (commit f552f40, 2026-12-17); as of 2026-12-21 no numbered release
+# contains it, so a version in range is reported even though a main
+# checkout may already be patched. To avoid crying wolf on patched
+# main checkouts, py/libs/math.py is also read: if evaluate_formula
+# no longer calls eval(), the finding is downgraded to info.
+
+_EASY_USE_AFFECTED = ((1, 3, 6), (1, 4, 2))
+_VERSION_RE = re.compile(r"(\d+)\.(\d+)\.(\d+)")
+
+
+def _parse_version(text: str) -> tuple[int, int, int] | None:
+    m = _VERSION_RE.search(text or "")
+    return tuple(int(x) for x in m.groups()) if m else None
+
+
+def _find_easy_use_dir(path: Path) -> Path | None:
+    """Accept ComfyUI root, custom_nodes dir, or the node pack itself."""
+    if "easy-use" in path.name.lower() or "easy_use" in path.name.lower():
+        return path if path.is_dir() else None
+    for candidate in (path / "custom_nodes", path):
+        if not candidate.is_dir():
+            continue
+        for child in sorted(candidate.iterdir()):
+            name = child.name.lower()
+            if child.is_dir() and ("easy-use" in name or "easy_use" in name):
+                return child
+    return None
+
+
+def _easy_use_version(node_dir: Path) -> tuple[str, str] | None:
+    """Return (version, source) from pyproject.toml or README changelog."""
+    pyproject = node_dir / "pyproject.toml"
+    if pyproject.is_file():
+        for line in pyproject.read_text(errors="replace").splitlines():
+            m = re.match(r"""\s*version\s*=\s*["']([^"']+)["']""", line)
+            if m and _parse_version(m.group(1)):
+                return m.group(1), "pyproject.toml"
+    for readme in ("README.md", "readme.md"):
+        path = node_dir / readme
+        if path.is_file():
+            m = re.search(r"\*\*v(\d+\.\d+\.\d+)\*\*",
+                          path.read_text(errors="replace"))
+            if m:
+                return m.group(1), f"{readme} changelog"
+    return None
+
+
+def _easy_use_still_evals(node_dir: Path) -> bool | None:
+    """True if py/libs/math.py still calls eval(, False if read and clean,
+    None if the file is missing/unreadable (unknown, not proof either way)."""
+    math_py = node_dir / "py" / "libs" / "math.py"
+    if not math_py.is_file():
+        return None
+    try:
+        text = math_py.read_text(errors="replace")
+    except OSError:
+        return None
+    return bool(re.search(r"(?<![\w.])eval\s*\(", text))
+
+
+def scan_comfyui_easy_use(path: str | Path) -> list[Finding]:
+    """Check an installed ComfyUI-Easy-Use against CVE-2026-155917."""
+    base = Path(path)
+    node_dir = _find_easy_use_dir(base)
+    if node_dir is None:
+        return [Finding(
+            rule="comfyui-easy-use-not-found", severity="info",
+            category="version", service="ComfyUI-Easy-Use",
+            evidence=str(base),
+            message_en=("No ComfyUI-Easy-Use folder found under "
+                        f"{base} — nothing to check for CVE-2026-155917."),
+            message_zh=f"{base} 下面没找到 ComfyUI-Easy-Use 文件夹"
+                       "——CVE-2026-155917 无可查对象。",
+        )]
+    found = _easy_use_version(node_dir)
+    if found is None:
+        return [Finding(
+            rule="comfyui-easy-use-version-unknown", severity="low",
+            category="version", service="ComfyUI-Easy-Use",
+            evidence=str(node_dir),
+            message_en=("ComfyUI-Easy-Use is installed but its version "
+                        "could not be read (no version in pyproject.toml "
+                        "or README changelog). CVE-2026-155917 affects "
+                        "1.3.6-1.4.2; check the version by hand."),
+            message_zh=("装了 ComfyUI-Easy-Use，但读不到版本号"
+                        "（pyproject.toml 和 README 更新日志里都没有）。"
+                        "CVE-2026-155917 影响 1.3.6-1.4.2，请手动确认版本。"),
+            fix_en="Check the version in ComfyUI-Manager, or update the "
+                   "node pack to current main.",
+            fix_zh="在 ComfyUI-Manager 里看版本，或把节点包更新到最新 main。",
+        )]
+    version, source = found
+    parsed = _parse_version(version)
+    lo, hi = _EASY_USE_AFFECTED
+    if parsed is None or not (lo <= parsed <= hi):
+        return []  # outside the affected range: no claim either way
+    still_evals = _easy_use_still_evals(node_dir)
+    if still_evals is False:
+        return [Finding(
+            rule="comfyui-easy-use-cve-2026-155917-patched-code",
+            severity="info", category="version",
+            service="ComfyUI-Easy-Use",
+            evidence=f"{node_dir} version {version} ({source}); "
+                     "py/libs/math.py has no eval() call",
+            message_en=(f"ComfyUI-Easy-Use {version} is in the "
+                        "CVE-2026-155917 range (1.3.6-1.4.2), but "
+                        "py/libs/math.py no longer calls eval() — this "
+                        "looks like a patched main checkout. Keep it "
+                        "updated; this check is not a guarantee."),
+            message_zh=(f"ComfyUI-Easy-Use {version} 在 CVE-2026-155917 "
+                        "影响范围内（1.3.6-1.4.2），但 py/libs/math.py "
+                        "里已经没有 eval() 调用——看起来是打过补丁的 main "
+                        "版本。保持更新；本检查不构成保证。"),
+        )]
+    return [Finding(
+        rule="comfyui-easy-use-cve-2026-155917", severity="high",
+        category="version", service="ComfyUI-Easy-Use",
+        evidence=f"{node_dir} version {version} ({source})",
+        message_en=(f"ComfyUI-Easy-Use {version} is affected by "
+                    "CVE-2026-155917 (1.3.6-1.4.2): a crafted workflow "
+                    "using the easy simpleMath / simpleMathDual nodes "
+                    "can run Python code on this machine when loaded. "
+                    "The fix is on upstream main (commit f552f40); no "
+                    "numbered release contained it as of 2026-12-21."),
+        message_zh=(f"ComfyUI-Easy-Use {version} 受 CVE-2026-155917 "
+                    "影响（1.3.6-1.4.2）：别人做的工作流只要带 easy "
+                    "simpleMath / simpleMathDual 节点，你一加载就可能在"
+                    "这台机器上执行 Python 代码。补丁已进上游 main"
+                    "（commit f552f40）；截至 2026-12-21 还没有正式版"
+                    "包含它。"),
+        fix_en=("Update ComfyUI-Easy-Use to current main (git pull in "
+                "the node folder, or Manager nightly), restart "
+                "ComfyUI, and until then do not load workflows from "
+                "people you do not trust."),
+        fix_zh=("把 ComfyUI-Easy-Use 更新到最新 main（节点文件夹里 "
+                "git pull，或 Manager 里选 nightly），重启 ComfyUI；"
+                "在此之前不要加载来历不明的工作流。"),
+    )]
+
+
+# --------------------------------------------------------------------------
+# Optional loopback probe (off by default)
+# --------------------------------------------------------------------------
+
+def probe_port(port: int, timeout: float = 0.75) -> dict:
+    """One HTTP GET to 127.0.0.1:<port>/. Never leaves the machine."""
+    url = f"http://127.0.0.1:{port}/"
+    request = urllib.request.Request(url, headers={"User-Agent": "local-ai-audit"})
+    class _NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, *args, **kwargs):
+            return None  # never follow: probe must stay on 127.0.0.1
+    opener = urllib.request.build_opener(_NoRedirect)
+    try:
+        with opener.open(request, timeout=timeout) as resp:
+            return {"port": port, "status": resp.status,
+                    "server": resp.headers.get("Server", "")}
+    except urllib.error.HTTPError as exc:
+        return {"port": port, "status": exc.code,
+                "server": exc.headers.get("Server", "") if exc.headers else ""}
+    except (urllib.error.URLError, OSError) as exc:
+        return {"port": port, "status": None, "error": type(exc).__name__}
+
+
+def evaluate_probe(listener: Listener, probe: dict) -> Finding | None:
+    """Confirm unauthenticated reachability only matters if already exposed."""
+    if probe.get("status") != 200 or listener.scope == "loopback":
+        return None
+    name = listener.service or f"port {listener.port}"
+    return Finding(
+        rule="probe-unauthenticated", severity="high", category="probe",
+        service=name, port=listener.port,
+        evidence=f"GET http://127.0.0.1:{listener.port}/ -> 200",
+        message_en=(f"{name} answered an unauthenticated request with HTTP 200 "
+                    "while bound beyond localhost — exposure is confirmed, "
+                    "not theoretical."),
+        message_zh=(f"{name} 在绑定非本机地址的同时，无鉴权请求返回了 HTTP 200"
+                    "——暴露已被证实，不是理论风险。"),
+        fix_en=_FIX_BIND_EN, fix_zh=_FIX_BIND_ZH,
+    )
+
+
+# --------------------------------------------------------------------------
+# Top level
+# --------------------------------------------------------------------------
+
+def run_audit(*, config_paths: list[str] | None = None,
+              comfyui_dirs: list[str] | None = None,
+              all_ports: bool = False, probe: bool = False,
+              check_env: bool = True, check_sockets: bool = True,
+              env: dict[str, str] | None = None,
+              listeners: list[Listener] | None = None) -> AuditResult:
+    findings: list[Finding] = []
+    probes: list[dict] = []
+    incomplete = False
+    reason = ""
+
+    if listeners is None and check_sockets:
+        try:
+            listeners = enumerate_listeners()
+        except RuntimeError as exc:
+            listeners = []
+            incomplete = True
+            reason = str(exc)
+    listeners = listeners or []
+    # Report known-service listeners (plus everything with --all-ports).
+    reported = [l for l in listeners if all_ports or l.port in KNOWN_SERVICES]
+    findings += evaluate_listeners(listeners, all_ports=all_ports)
+
+    if check_env:
+        findings += evaluate_env(env)
+
+    for path in config_paths or []:
+        try:
+            findings += scan_config_file(path)
+        except OSError as exc:
+            incomplete = True
+            reason = f"cannot read config {path}: {exc.strerror or exc}"
+
+    for path in comfyui_dirs or []:
+        try:
+            findings += scan_comfyui_easy_use(path)
+        except OSError as exc:
+            incomplete = True
+            reason = f"cannot read ComfyUI dir {path}: {exc.strerror or exc}"
+
+    if probe:
+        seen_ports: set[int] = set()
+        for listener in reported:
+            if listener.port in seen_ports or listener.port not in KNOWN_SERVICES:
+                continue
+            seen_ports.add(listener.port)
+            result = probe_port(listener.port)
+            probes.append(result)
+            finding = evaluate_probe(listener, result)
+            if finding:
+                findings.append(finding)
+
+    findings.sort(key=lambda f: -_SEVERITY_ORDER.index(f.severity))
+    score = min(100, sum(SEVERITY_POINTS[f.severity] for f in findings))
+    severities = {f.severity for f in findings}
+    if severities & {"critical", "high"}:
+        verdict = "EXPOSED"
+    elif severities & {"medium", "low"}:
+        verdict = "WARNING"
+    elif incomplete:
+        verdict = "INCOMPLETE"
+    else:
+        verdict = "OK"
+    return AuditResult(verdict=verdict, risk_score=score, listeners=reported,
+                       findings=findings, probes=probes,
+                       incomplete=incomplete, incomplete_reason=reason)

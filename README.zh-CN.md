@@ -1,0 +1,119 @@
+# local-ai-audit
+
+[English](README.md) | 简体中文
+
+**本地 AI 只有绑定 localhost 才算本地。一条命令查清楚。**
+
+`local-ai-audit` 是一个小巧、零依赖、**只读**的暴露面体检工具，面向在
+8/16 GB 显卡上跑本地 AI 的用户。Ollama、ComfyUI、llama.cpp server、
+LM Studio 这些服务大多**没有内置鉴权**——绑在 `127.0.0.1` 上很安全，
+但只要出现一个 `0.0.0.0`、一个 `--listen`、或一次 Docker 端口发布，
+你网络里的人（如果还做了端口转发，就是整个互联网）就能用你的显卡、
+看你的提示词，甚至——通过 ComfyUI/Jupyter——执行代码。
+
+它只检查、不改动任何东西：
+
+- **监听端口**——枚举正在监听的 TCP 套接字（Linux 读 `/proc`，其他系统
+  只读调用 `netstat`/`ss`），标记绑定到本机之外的已知本地 AI 服务：
+  Ollama `11434`、llama.cpp/LocalAI `8080`、ComfyUI `8188`、
+  LM Studio `1234`、Jan `1337`、text-generation-webui `5000`、
+  KoboldCpp `5001`、Gradio/SD WebUI `7860`、vLLM `8000`、
+  Open WebUI `3000`、Jupyter `8888`、InvokeAI `9090`。
+  严重程度按暴露后果分级：ComfyUI/Jupyter/Gradio（可执行代码）为
+  critical，模型服务为 high，有鉴权的前端为 medium；局域网绑定比
+  全网卡绑定低一档，公网绑定直接 critical。
+- **环境变量**——`OLLAMA_HOST=0.0.0.0`、`OLLAMA_ORIGINS=*`、
+  `GRADIO_SERVER_NAME`、`LLAMA_ARG_HOST` 等。
+- **你指定的配置文件**（`--config`，可重复）——`host: 0.0.0.0`、
+  裸 `--listen`、Gradio `share=True` 公网隧道、CORS 通配、鉴权被关、
+  Jupyter token 为空、明文密钥（**报告里值会被脱敏，绝不打印原文**）。
+- **可选 `--probe`**——对每个正在监听的已知端口向 `127.0.0.1` 发一个
+  HTTP GET，确认是否无鉴权可访问。只连回环地址，默认关闭；不加这个
+  参数就不会有任何网络连接。
+- **ComfyUI-Easy-Use 版本**（`--comfyui-dir`，可重复）——读已装节点包的
+  版本号，对照 CVE-2026-155917（1.3.6–1.4.2：别人分享的工作流里
+  simpleMath 公式能通过 `eval()` 执行 Python）。还会读
+  `py/libs/math.py`，打过补丁的 main 版不会被误报。警告全文：
+  [advisories/CVE-2026-155917.zh-CN.md](advisories/CVE-2026-155917.zh-CN.md)
+
+纯 Python 标准库。输出支持英文/中文（`--lang zh`），人类可读或
+`--json` 给 CI/agent 用。
+
+## 安装
+
+```bash
+git clone https://github.com/PixelDonkeyStudio/local-ai-audit.git
+cd local-ai-audit
+pip install .
+# 或免安装直接跑：
+PYTHONPATH=src python -m local_ai_audit scan
+```
+
+## 用法
+
+```bash
+local-ai-audit scan                      # 端口 + 环境变量
+local-ai-audit scan --lang zh            # 中文输出
+local-ai-audit scan --config comfyui.yaml --config run.bat
+local-ai-audit scan --all-ports          # 未知暴露端口也报
+local-ai-audit scan --probe --json       # 确认无鉴权访问
+local-ai-audit scan --comfyui-dir ~/ComfyUI   # Easy-Use CVE-2026-155917 检查
+```
+
+示例：
+
+```text
+local-ai-audit — 本地 AI 暴露面体检（只读）
+  判定: EXPOSED   风险分: 25/100
+
+正在监听的本地 AI 服务:
+  已知本地 AI 端口都没有在监听
+
+发现:
+  ▲▲ [high] env-bind-all: OLLAMA_HOST=0.0.0.0:11434 会让 Ollama 监听所有网卡。
+      OLLAMA_HOST=0.0.0.0:11434
+      修法: 把 OLLAMA_HOST 改为 127.0.0.1（或删掉），除非你确实要给其他机器提供服务。
+```
+
+### 判定与退出码（CI 友好）
+
+| 判定         | 含义                                             | 退出码 |
+|--------------|--------------------------------------------------|--------|
+| `OK`         | 已知服务只绑本机，或没有运行                     | 0      |
+| `WARNING`    | 中/低风险发现（如 CORS 通配）                    | 1      |
+| `EXPOSED`    | 高/严重：本机之外可达                            | 2      |
+| `INCOMPLETE` | 有检查没跑成（无套接字来源、配置文件读不了）     | 3      |
+
+## 为什么做这个
+
+暴露在外的本地 AI 服务每天都被扫描器发现：绑了 `0.0.0.0` 的 Ollama
+会被陌生人白用，暴露的 ComfyUI 会被拿去挖矿。修法通常就一行——绑
+`127.0.0.1`——但前提是你得先知道。我们是在给自己的 8/16 GB 工作站
+做体检时做的这个工具；现在每个服务常驻运行前都要先过这一关。
+配套工具：[gguf-guard](https://github.com/PixelDonkeyStudio/gguf-guard) 在运行前
+扫模型文件，local-ai-audit 在服务启动后查暴露面。
+
+## 局限
+
+- **只读且本地**：绝不改配置、绝不发送凭据，不加 `--probe` 就绝不
+  建立网络连接。它也看不到你的防火墙规则、路由器端口转发、
+  Tailscale/ngrok 隧道或服务前面的反向代理——绑了 localhost 但套了
+  公网隧道，照样是公网可达。
+- 服务按端口号惯例识别；别的程序占了 `11434` 也会被报成 Ollama。
+  用 `--all-ports` 查看所有暴露端口。
+- 配置扫描只对你指定的文件做模式匹配，不会满磁盘找配置；扫干净
+  不等于配置绝对安全。
+
+## 开发
+
+```bash
+python -m unittest discover -s tests -v
+```
+
+测试使用合成的 `/proc`/`netstat`/`ss` 输出、合成配置文件，以及回环
+HTTP 服务器测 probe——不需要真实服务。
+
+## 许可证
+
+MIT © 2026 PixelDonkeyStudio。PixelDonkeyStudio 面向 8/16 GB 显卡的
+本地 AI 工具链之一——见 https://pixeldonkeystudio.com

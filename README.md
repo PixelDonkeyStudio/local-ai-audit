@@ -1,0 +1,129 @@
+# local-ai-audit
+
+English | [简体中文](README.zh-CN.md)
+
+**Your local AI is only local if it is bound to localhost. Check in one command.**
+
+`local-ai-audit` is a small, dependency-free, **read-only** exposure check for
+the services people run on 8/16 GB GPUs. Ollama, ComfyUI, llama.cpp server,
+LM Studio and friends mostly ship with **no built-in authentication** — safe
+on `127.0.0.1`, but one `0.0.0.0`, one `--listen`, or one Docker port publish
+and anyone on your network (or, with port-forwarding, the internet) can use
+your GPU, read your prompts, or — with ComfyUI/Jupyter — run code.
+
+It checks, without changing anything:
+
+- **Listening ports** — enumerates listening TCP sockets (`/proc` on Linux,
+  read-only `netstat`/`ss` elsewhere) and flags known local-AI services
+  bound beyond localhost: Ollama `11434`, llama.cpp/LocalAI `8080`,
+  ComfyUI `8188`, LM Studio `1234`, Jan `1337`, text-generation-webui
+  `5000`, KoboldCpp `5001`, Gradio/SD WebUI `7860`, vLLM `8000`,
+  Open WebUI `3000`, Jupyter `8888`, InvokeAI `9090`.
+  Severity reflects what exposure buys an attacker: ComfyUI/Jupyter/Gradio
+  (code execution) are critical, model servers high, auth-fronted UIs medium;
+  LAN binds score one step below all-interfaces, public binds are critical.
+- **Environment variables** — `OLLAMA_HOST=0.0.0.0`, `OLLAMA_ORIGINS=*`,
+  `GRADIO_SERVER_NAME`, `LLAMA_ARG_HOST`, and friends.
+- **Config files you point it at** (`--config`, repeatable) — `host: 0.0.0.0`,
+  bare `--listen`, Gradio `share=True` public tunnels, CORS wildcards,
+  disabled auth, empty Jupyter token, and plaintext secrets
+  (**values are redacted in the report, never printed**).
+- **Optional `--probe`** — one HTTP GET to `127.0.0.1` on each listening
+  known port to confirm unauthenticated access. Loopback only, off by
+  default; nothing is contacted over the network without it.
+- **ComfyUI-Easy-Use version** (`--comfyui-dir`, repeatable) — reads the
+  installed node pack's version and checks it against CVE-2026-155917
+  (1.3.6–1.4.2: a shared workflow's simpleMath formula runs Python via
+  `eval()`). Also reads `py/libs/math.py`, so a patched main checkout
+  isn't flagged as vulnerable. Advisory:
+  [advisories/CVE-2026-155917.md](advisories/CVE-2026-155917.md)
+
+Pure Python standard library. Output in English or Chinese (`--lang zh`),
+human-readable or `--json` for CI/agents.
+
+## Install
+
+```bash
+git clone https://github.com/PixelDonkeyStudio/local-ai-audit.git
+cd local-ai-audit
+pip install .
+# or run without installing:
+PYTHONPATH=src python -m local_ai_audit scan
+```
+
+## Usage
+
+```bash
+local-ai-audit scan                      # ports + environment
+local-ai-audit scan --lang zh            # Chinese output / 中文输出
+local-ai-audit scan --config comfyui.yaml --config run.bat
+local-ai-audit scan --all-ports          # also flag unknown exposed ports
+local-ai-audit scan --probe --json       # confirm unauthenticated access
+local-ai-audit scan --comfyui-dir ~/ComfyUI   # Easy-Use CVE-2026-155917 check
+```
+
+Example:
+
+```text
+local-ai-audit — local AI exposure check (read-only)
+  verdict: EXPOSED   risk score: 25/100
+
+Local AI services listening:
+  0.0.0.0:11434  Ollama  [EXPOSED beyond localhost]
+  127.0.0.1:8080  llama.cpp server / LocalAI  [localhost only]
+
+Findings:
+  ▲▲ [high] exposed-port: Ollama is listening on all network interfaces
+      (0.0.0.0:11434), not just localhost. Anyone who can reach that
+      address can use it; most local-AI services have no built-in
+      authentication.
+      0.0.0.0:11434
+      fix: Bind it to 127.0.0.1 only (e.g. host 127.0.0.1), or put it
+      behind a firewall/VPN and enable its API key/auth if it has one.
+```
+
+### Verdicts and exit codes (CI-friendly)
+
+| Verdict      | Meaning                                          | Exit |
+|--------------|--------------------------------------------------|------|
+| `OK`         | Known services are localhost-only or not running | 0    |
+| `WARNING`    | Medium/low findings (e.g. CORS wildcard)         | 1    |
+| `EXPOSED`    | High/critical: reachable beyond localhost        | 2    |
+| `INCOMPLETE` | A check could not run (no socket source, unreadable config) | 3 |
+
+## Why
+
+Exposed local-AI services are found by scanners every day: Ollama instances
+bound to `0.0.0.0` get used by strangers, and exposed ComfyUI instances get
+mined on. The fix is usually one line — bind `127.0.0.1` — but first you
+have to know. We built this after auditing our own 8/16 GB workstation,
+where every service now has to pass this check before it stays running.
+Companion tool: [gguf-guard](https://github.com/PixelDonkeyStudio/gguf-guard) scans
+model files before you run them; local-ai-audit checks the services after
+you start them.
+
+## Limits
+
+- **Read-only and local**: it never changes config, never sends credentials,
+  and (without `--probe`) never opens a network connection. It also cannot
+  see your firewall rules, router port-forwarding, Tailscale/ngrok tunnels,
+  or a reverse proxy in front of a service — a localhost bind behind a
+  public tunnel is still public.
+- Port numbers identify services by convention; another program on `11434`
+  will be reported as Ollama. Use `--all-ports` to see everything exposed.
+- Config scanning is pattern matching on files you name; it does not hunt
+  the filesystem for configs, and a clean scan is not proof a config is safe.
+
+## Development
+
+```bash
+python -m unittest discover -s tests -v
+```
+
+Tests use synthetic `/proc`/`netstat`/`ss` output, synthetic configs, and a
+loopback HTTP server for the probe — no real services needed.
+
+## License
+
+MIT © 2026 PixelDonkeyStudio. Part of the PixelDonkeyStudio local-AI
+toolkit for 8/16 GB GPUs — see https://pixeldonkeystudio.com
