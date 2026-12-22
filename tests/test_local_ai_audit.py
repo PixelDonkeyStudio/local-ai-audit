@@ -25,6 +25,8 @@ from local_ai_audit.audit import (  # noqa: E402
     scan_comfyui_easy_use,
     scan_config_text,
     scan_envkit_project,
+    scan_mcp_memory_project,
+    scan_mcp_memory_text,
 )
 from local_ai_audit.cli import main  # noqa: E402
 
@@ -357,6 +359,88 @@ class TestEnvKitCve(unittest.TestCase):
                              "--envkit-version", "1.0.9", "--lang", "zh"])
             self.assertEqual(code, 2)
             self.assertIn("CVE-2026-156561", buf.getvalue())
+
+
+class TestMcpMemoryCveWave(unittest.TestCase):
+    def test_old_pin_bind_and_placeholder_key(self):
+        findings = scan_mcp_memory_text(
+            "mcp-memory-service==11.9.0\n"
+            "MCP_SSE_HOST=0.0.0.0\n"
+            "MCP_HTTP_HOST=127.0.0.1\n"
+            "MCP_API_KEY=change-me-please\n", "cfg")
+        rules = [(f.rule, f.severity) for f in findings]
+        self.assertIn(("mcp-memory-service-old-version", "high"), rules)
+        self.assertIn(("mcp-memory-service-nonloopback-bind", "high"), rules)
+        self.assertIn(("mcp-memory-service-placeholder-api-key", "high"), rules)
+        self.assertNotIn("change-me-please",
+                         " ".join(f.evidence for f in findings))
+
+    def test_safe_pin_and_loopback_clean(self):
+        findings = scan_mcp_memory_text(
+            "mcp-memory-service>=13.6.0\n"
+            "MCP_SSE_HOST=${MCP_SSE_HOST:-127.0.0.1}\n"
+            "MCP_API_KEY=${MCP_API_KEY:?set it}\n", "cfg")
+        self.assertEqual(findings, [])
+
+    def test_cap_below_safe_line_and_unpinned(self):
+        findings = scan_mcp_memory_text(
+            "mcp-memory-service<13.0\n", "cfg")
+        self.assertEqual(findings[0].severity, "high")
+        findings = scan_mcp_memory_text(
+            '"args": ["mcp-memory-service"]\n', "mcp.json")
+        self.assertEqual(findings[0].rule,
+                         "mcp-memory-service-version-unknown")
+        self.assertEqual(findings[0].severity, "low")
+
+    def test_project_folder_and_version_flag(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "requirements.txt").write_text(
+                "mcp-memory-service-lite==13.5.0\n")
+            (root / "docker-compose.http.yml").write_text(
+                "environment:\n  MCP_HTTP_HOST: 0.0.0.0\n")
+            findings = scan_mcp_memory_project(root)
+            rules = [f.rule for f in findings]
+            self.assertIn("mcp-memory-service-old-version", rules)
+            self.assertIn("mcp-memory-service-nonloopback-bind", rules)
+            self.assertEqual(scan_mcp_memory_project(
+                "", version="14.0.0"), [])
+            self.assertEqual(scan_mcp_memory_project(
+                "", version="banana")[0].severity, "low")
+            result = run_audit(listeners=[], env={},
+                               mcp_memory_dirs=[str(root)])
+            self.assertEqual(result.verdict, "EXPOSED")
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                code = main(["scan", "--no-sockets", "--no-env",
+                             "--mcp-memory-dir", str(root),
+                             "--lang", "zh"])
+            self.assertEqual(code, 2)
+            self.assertIn("CVE-2026-157275", buf.getvalue())
+
+
+    def test_cross_review_regressions(self):
+        for text in ("mcp-memory-service~=13.5.0\n",
+                     "mcp-memory-service>=13.0.0,<13.6.0\n",
+                     'name = "mcp-memory-service"\nversion = "12.0.0"\n'):
+            findings = scan_mcp_memory_text(text, "cfg")
+            self.assertEqual(findings[0].rule,
+                             "mcp-memory-service-old-version", text)
+        self.assertEqual(scan_mcp_memory_text(
+            "mcp-memory-service~=13.5\n", "cfg"), [])
+        self.assertEqual(scan_mcp_memory_text(
+            "MCP_SSE_HOST=::1%eth0\n", "cfg"), [])
+        findings = scan_mcp_memory_text(
+            "MCP_API_KEY=${MCP_API_KEY:=change-me-now}\n", "cfg")
+        self.assertEqual(findings[0].rule,
+                         "mcp-memory-service-placeholder-api-key")
+
+    def test_missing_folder_info(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            findings = scan_mcp_memory_project(tmp)
+            self.assertEqual(findings[0].rule,
+                             "mcp-memory-service-config-not-found")
+            self.assertEqual(findings[0].severity, "info")
 
 
 if __name__ == "__main__":

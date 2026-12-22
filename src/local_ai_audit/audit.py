@@ -8,6 +8,7 @@ the network by default, and no credentials are ever sent or printed.
 """
 from __future__ import annotations
 
+import hashlib
 import ipaddress
 import json
 import os
@@ -312,6 +313,8 @@ ENV_RULES: dict[str, tuple[str, str]] = {
     "VLLM_HOST": ("vLLM", "host"),
     "GRADIO_SERVER_NAME": ("Gradio", "host"),
     "JUPYTER_HOST": ("Jupyter", "host"),
+    "MCP_SSE_HOST": ("mcp-memory-service", "host"),
+    "MCP_HTTP_HOST": ("mcp-memory-service", "host"),
 }
 
 _ALL_INTERFACES = ("0.0.0.0", "::", "*", "[::]")
@@ -782,6 +785,312 @@ def scan_envkit_project(path: str | Path,
     return findings
 
 
+
+# --------------------------------------------------------------------------
+# mcp-memory-service CVE wave check (2026-12-22, read-only)
+# --------------------------------------------------------------------------
+# VulnCheck published 19 CVE ids on 2026-12-22 (CVE-2026-157275 to
+# CVE-2026-157293; CVSS v4.0: 8 critical, 6 high, 5 medium) for flaws
+# the maintainer had already disclosed and fixed in earlier releases.
+# Fixed versions run 11.8.2-13.6.0 depending on the flaw, so 13.6.0 is
+# the safe line for the whole batch (14.0.0 was current on 2026-12-22).
+# This check only reads files the user points at: version pins in
+# requirements/pyproject/MCP configs, MCP_SSE_HOST / MCP_HTTP_HOST
+# binds, and MCP_API_KEY values (compared by hash against the known
+# documented default from docker-compose.http.yml, CVE-2026-157278;
+# the value itself is never printed or stored here).
+
+_MCP_MEMORY_SAFE = (13, 6, 0)
+# SHA-256 of the documented placeholder MCP_API_KEY shipped in
+# tools/docker/docker-compose.http.yml before 13.0.0 (CVE-2026-157278).
+_MCP_MEMORY_DEFAULT_KEY_SHA256 = (
+    "9279d405f60bf61ed86cec977d0b9550ef7e17e7e18b31e2ca8893d6603824e6")
+_MCP_MEMORY_PLACEHOLDERS = (
+    "change-me", "changeme", "change_me", "your-api-key", "your_api_key",
+    "your-key", "placeholder", "example-key", "example_api_key",
+    "default-key", "default_api_key", "replace-me", "replace_me",
+    "insert-key",
+)
+_MCP_MEMORY_FILES = (
+    "requirements.txt", "requirements-dev.txt", "pyproject.toml",
+    "Pipfile", "uv.lock", "poetry.lock", ".mcp.json", "mcp.json",
+    "claude_desktop_config.json", "docker-compose.yml",
+    "docker-compose.yaml", "docker-compose.http.yml",
+    "compose.yml", "compose.yaml", ".env",
+)
+_MCP_MEMORY_PIN = re.compile(
+    r"mcp-memory-service(?:-lite)?\s*(?:\[[\w,\-]+\])?\s*"
+    r"(===|==|~=|>=|<=|!=|<|>|@|:)?\s*v?(\d+\.\d+(?:\.\d+)?)?",
+    re.IGNORECASE)
+_MCP_HOST_LINE = re.compile(
+    r"(MCP_SSE_HOST|MCP_HTTP_HOST)\s*[:=]\s*[\"']?([^\s\"',}\]]+)",
+    re.IGNORECASE)
+_MCP_KEY_LINE = re.compile(
+    r"MCP_API_KEY\s*[:=]\s*[\"']?([^\s\"',}\]]+)", re.IGNORECASE)
+
+
+def _is_loopback_host(value: str) -> bool:
+    host = value.strip().strip("[]").split("%")[0].lower()
+    if host.count(":") < 2:
+        host = host.split(":")[0]
+    if host in ("localhost",):
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _shell_default(value: str) -> str:
+    """${VAR:-default} / ${VAR-default} -> default; plain value as-is."""
+    m = re.match(r"\$\{[^}:]+:?-?=?([^}]*)\}?", value)
+    return m.group(1) if m else value
+
+
+def _mcp_memory_version_finding(version: str, evidence: str) -> Finding:
+    return Finding(
+        rule="mcp-memory-service-old-version", severity="high",
+        category="version", service="mcp-memory-service",
+        evidence=evidence,
+        message_en=(f"mcp-memory-service {version} is below 13.6.0. "
+                    "On 2026-12-22 VulnCheck published 19 CVE ids "
+                    "(CVE-2026-157275 to CVE-2026-157293) for flaws "
+                    "already fixed in earlier releases; the highest "
+                    "fixed version in the batch is 13.6.0. They include "
+                    "missing authentication on the SSE/HTTP transports "
+                    "when bound off loopback."),
+        message_zh=(f"mcp-memory-service {version} 低于 13.6.0。"
+                    "2026-12-22 VulnCheck 给一批早已修复的漏洞发了 19 个 "
+                    "CVE 编号（CVE-2026-157275 至 CVE-2026-157293），"
+                    "这批里最高的修复版是 13.6.0。其中包括 SSE/HTTP "
+                    "传输绑到非回环地址时缺鉴权。"),
+        fix_en=("Upgrade mcp-memory-service to 13.6.0 or later "
+                "(14.0.0 was current on 2026-12-22; note its tool "
+                "profile change), keep MCP_SSE_HOST/MCP_HTTP_HOST on "
+                "127.0.0.1 unless you need remote access, and review "
+                "stored memories if the service was ever exposed."),
+        fix_zh=("把 mcp-memory-service 升级到 13.6.0 或更高"
+                "（2026-12-22 当前版 14.0.0，注意它改了工具 profile），"
+                "MCP_SSE_HOST/MCP_HTTP_HOST 保持 127.0.0.1，除非确实需要"
+                "远程访问；如果服务曾经暴露过，审查已存的 memories。"))
+
+
+def scan_mcp_memory_text(text: str, source: str) -> list[Finding]:
+    findings: list[Finding] = []
+    seen_versions: set[str] = set()
+    pending_lock_name = False
+    for lineno, line in enumerate(text.splitlines(), 1):
+        stripped = line.strip()
+        if not stripped or stripped.startswith(("#", "//", ";")):
+            continue
+        if re.match(r'name\s*=\s*"mcp-memory-service(?:-lite)?"',
+                    stripped, re.IGNORECASE):
+            pending_lock_name = True
+            continue
+        if pending_lock_name:
+            vm = re.match(r'version\s*=\s*"(\d+\.\d+\.\d+)"', stripped)
+            if vm:
+                pending_lock_name = False
+                if _parse_version(vm.group(1)) < _MCP_MEMORY_SAFE \
+                        and vm.group(1) not in seen_versions:
+                    seen_versions.add(vm.group(1))
+                    findings.append(_mcp_memory_version_finding(
+                        vm.group(1), f"{source}:{lineno}: {redact(line)}"))
+                continue
+            if stripped.startswith("["):
+                pending_lock_name = False
+        for m in _MCP_MEMORY_PIN.finditer(line):
+            op, version = m.group(1), m.group(2)
+            if version:
+                parsed = _parse_version(
+                    version if version.count('.') == 2 else version + '.0')
+                exact = op in ("==", "===", "@", ":", None) or (
+                    op == "~=" and version.count(".") == 2)
+                if parsed and parsed < _MCP_MEMORY_SAFE and exact:
+                    if version not in seen_versions:
+                        seen_versions.add(version)
+                        findings.append(_mcp_memory_version_finding(
+                            version, f"{source}:{lineno}: {redact(line)}"))
+                elif parsed and op in ("<", "<=") and parsed <= _MCP_MEMORY_SAFE:
+                    findings.append(Finding(
+                        rule="mcp-memory-service-old-version",
+                        severity="high", category="version",
+                        service="mcp-memory-service",
+                        evidence=f"{source}:{lineno}: {redact(line)}",
+                        message_en=(f"This pin caps mcp-memory-service "
+                                    f"below the 13.6.0 safe line "
+                                    f"({op}{version}); the 2026-12-22 CVE "
+                                    "batch (CVE-2026-157275 to "
+                                    "CVE-2026-157293) is fixed by 13.6.0."),
+                        message_zh=(f"这个版本约束把 mcp-memory-service "
+                                    f"卡在 13.6.0 安全线以下（{op}{version}）；"
+                                    "2026-12-22 那批 CVE（CVE-2026-157275 至 "
+                                    "CVE-2026-157293）到 13.6.0 才全修完。"),
+                        fix_en="Allow mcp-memory-service 13.6.0 or later "
+                               "and upgrade.",
+                        fix_zh="放开到 mcp-memory-service 13.6.0 或更高并升级。"))
+            # second specifier on the same line, e.g. >=13.0,<13.6.0
+            cap = re.search(r",\s*(<=?)\s*v?(\d+\.\d+(?:\.\d+)?)",
+                            line[m.end():])
+            if cap:
+                cap_v = cap.group(2)
+                cap_parsed = _parse_version(
+                    cap_v if cap_v.count(".") == 2 else cap_v + ".0")
+                if cap_parsed and cap_parsed <= _MCP_MEMORY_SAFE:
+                    findings.append(Finding(
+                        rule="mcp-memory-service-old-version",
+                        severity="high", category="version",
+                        service="mcp-memory-service",
+                        evidence=f"{source}:{lineno}: {redact(line)}",
+                        message_en=("This pin caps mcp-memory-service "
+                                    "below the 13.6.0 safe line; the "
+                                    "2026-12-22 CVE batch "
+                                    "(CVE-2026-157275 to CVE-2026-157293) "
+                                    "is fixed by 13.6.0."),
+                        message_zh=("这个版本约束把 mcp-memory-service 卡在 "
+                                    "13.6.0 安全线以下；2026-12-22 那批 CVE"
+                                    "（CVE-2026-157275 至 CVE-2026-157293）"
+                                    "到 13.6.0 才全修完。"),
+                        fix_en="Allow mcp-memory-service 13.6.0 or later "
+                               "and upgrade.",
+                        fix_zh="放开到 mcp-memory-service 13.6.0 或更高并升级。"))
+            if not version and "mcp-memory-service" in line.lower():
+                findings.append(Finding(
+                    rule="mcp-memory-service-version-unknown",
+                    severity="low", category="version",
+                    service="mcp-memory-service",
+                    evidence=f"{source}:{lineno}: {redact(line)}",
+                    message_en=("mcp-memory-service is referenced here "
+                                "without a version. Versions below 13.6.0 "
+                                "carry flaws from the 2026-12-22 CVE batch "
+                                "(CVE-2026-157275 to CVE-2026-157293); "
+                                "check the installed version by hand."),
+                    message_zh=("这里引用了 mcp-memory-service 但没写版本。"
+                                "低于 13.6.0 的版本带 2026-12-22 那批 CVE 的"
+                                "漏洞（CVE-2026-157275 至 CVE-2026-157293）；"
+                                "请手动确认已装版本。"),
+                    fix_en="Pin or upgrade to mcp-memory-service 13.6.0+.",
+                    fix_zh="固定或升级到 mcp-memory-service 13.6.0+。"))
+                break
+        for var, raw in _MCP_HOST_LINE.findall(line):
+            value = _shell_default(raw.strip("\"'"))
+            if value and not value.startswith("$") \
+                    and not _is_loopback_host(value):
+                findings.append(Finding(
+                    rule="mcp-memory-service-nonloopback-bind",
+                    severity="high", category="config",
+                    service="mcp-memory-service",
+                    evidence=f"{source}:{lineno}: {var}={value}",
+                    message_en=(f"{var}={value} binds mcp-memory-service "
+                                "beyond loopback. Before 11.11.0 the SSE "
+                                "transport had no authentication "
+                                "(CVE-2026-157276), and before 11.15.0 "
+                                "the streamable HTTP entry point had the "
+                                "same gap (CVE-2026-157279): anyone who "
+                                "can reach it can read, plant or delete "
+                                "memories."),
+                    message_zh=(f"{var}={value} 把 mcp-memory-service 绑到了"
+                                "回环地址之外。11.11.0 之前 SSE 传输没有鉴权"
+                                "（CVE-2026-157276），11.15.0 之前 streamable "
+                                "HTTP 入口同样缺鉴权（CVE-2026-157279）："
+                                "能连上的人就能读、植入或删除 memories。"),
+                    fix_en=("Bind 127.0.0.1, or upgrade to 13.6.0+ and "
+                            "put real authentication / a VPN in front "
+                            "of any remote bind."),
+                    fix_zh=("绑 127.0.0.1；或升级到 13.6.0+，远程绑定前面"
+                            "加真正的鉴权/VPN。")))
+        for raw in _MCP_KEY_LINE.findall(line):
+            value = _shell_default(raw.strip("\"'"))
+            if not value or value.startswith("$"):
+                continue
+            digest = hashlib.sha256(value.encode()).hexdigest()
+            if digest == _MCP_MEMORY_DEFAULT_KEY_SHA256:
+                findings.append(Finding(
+                    rule="mcp-memory-service-default-api-key",
+                    severity="critical", category="config",
+                    service="mcp-memory-service",
+                    evidence=f"{source}:{lineno}: MCP_API_KEY=***redacted***",
+                    message_en=("MCP_API_KEY is the documented placeholder "
+                                "shipped in docker-compose.http.yml before "
+                                "13.0.0 (CVE-2026-157278). Anyone who read "
+                                "the project docs knows this key."),
+                    message_zh=("MCP_API_KEY 是 13.0.0 之前 "
+                                "docker-compose.http.yml 里自带的文档占位值"
+                                "（CVE-2026-157278）。看过项目文档的人都知道"
+                                "这个 key。"),
+                    fix_en=("Generate a fresh random key, rotate it "
+                            "everywhere it was used, and review stored "
+                            "memories if the HTTP API was reachable."),
+                    fix_zh=("生成新的随机 key，在所有用过的地方轮换；"
+                            "如果 HTTP API 曾经可达，审查已存的 memories。")))
+            elif any(p in value.lower() for p in _MCP_MEMORY_PLACEHOLDERS):
+                findings.append(Finding(
+                    rule="mcp-memory-service-placeholder-api-key",
+                    severity="high", category="config",
+                    service="mcp-memory-service",
+                    evidence=f"{source}:{lineno}: MCP_API_KEY=***redacted***",
+                    message_en=("MCP_API_KEY looks like a placeholder/"
+                                "example value, not a real secret "
+                                "(value redacted)."),
+                    message_zh=("MCP_API_KEY 看起来是占位/示例值，不是真密钥"
+                                "（值已脱敏）。"),
+                    fix_en="Set a fresh random MCP_API_KEY and rotate "
+                           "the placeholder anywhere it was used.",
+                    fix_zh="设置新的随机 MCP_API_KEY，并轮换占位值用过的地方。"))
+    return findings
+
+
+def scan_mcp_memory_project(path: str | Path,
+                            version: str | None = None) -> list[Finding]:
+    """Read-only check of one folder/file for the 2026-12-22 CVE batch."""
+    base = Path(path)
+    findings: list[Finding] = []
+    if version:
+        parsed = _parse_version(version)
+        if parsed is None:
+            findings.append(Finding(
+                rule="mcp-memory-service-version-unparsed", severity="low",
+                category="version", service="mcp-memory-service",
+                evidence=f"--mcp-memory-version {version}",
+                message_en=(f"Could not parse mcp-memory-service version "
+                            f"'{version}'; the safe line for the "
+                            "2026-12-22 CVE batch is 13.6.0."),
+                message_zh=(f"读不懂 mcp-memory-service 版本 '{version}'；"
+                            "2026-12-22 那批 CVE 的安全线是 13.6.0。"),
+                fix_en="Upgrade to 13.6.0 or later.",
+                fix_zh="升级到 13.6.0 或更高。"))
+        elif parsed < _MCP_MEMORY_SAFE:
+            findings.append(_mcp_memory_version_finding(
+                version, f"--mcp-memory-version {version}"))
+    targets: list[Path] = []
+    if base.is_file():
+        targets = [base]
+    elif base.is_dir():
+        targets = [base / name for name in _MCP_MEMORY_FILES]
+        targets.append(base / "tools" / "docker" / "docker-compose.http.yml")
+        targets += sorted(base.glob("requirements*.txt"))
+    seen_any = False
+    for file_path in dict.fromkeys(targets):
+        if not file_path.is_file():
+            continue
+        seen_any = True
+        findings += scan_mcp_memory_text(
+            file_path.read_text(errors="replace"), str(file_path))
+    if not seen_any and not version:
+        findings.append(Finding(
+            rule="mcp-memory-service-config-not-found", severity="info",
+            category="config", service="mcp-memory-service",
+            evidence=str(base),
+            message_en=(f"No requirements/pyproject/MCP config/compose/"
+                        f".env file found in {base} — nothing to check. "
+                        "This only reads files you point it at; pass "
+                        "--mcp-memory-version to check a version."),
+            message_zh=(f"{base} 里没找到 requirements/pyproject/MCP 配置/"
+                        "compose/.env 文件——无可查。这只读你指定的文件；"
+                        "查版本请加 --mcp-memory-version。")))
+    return findings
+
+
 # --------------------------------------------------------------------------
 # Optional loopback probe (off by default)
 # --------------------------------------------------------------------------
@@ -831,6 +1140,8 @@ def run_audit(*, config_paths: list[str] | None = None,
               comfyui_dirs: list[str] | None = None,
               envkit_dirs: list[str] | None = None,
               envkit_version: str | None = None,
+              mcp_memory_dirs: list[str] | None = None,
+              mcp_memory_version: str | None = None,
               all_ports: bool = False, probe: bool = False,
               check_env: bool = True, check_sockets: bool = True,
               env: dict[str, str] | None = None,
@@ -875,6 +1186,16 @@ def run_audit(*, config_paths: list[str] | None = None,
         except OSError as exc:
             incomplete = True
             reason = f"cannot read EnvKit project {path}: {exc.strerror or exc}"
+    for path in mcp_memory_dirs or []:
+        try:
+            findings += scan_mcp_memory_project(
+                path, version=mcp_memory_version)
+        except OSError as exc:
+            incomplete = True
+            reason = f"cannot read mcp-memory-service project {path}: {exc.strerror or exc}"
+    if mcp_memory_version and not mcp_memory_dirs:
+        findings += scan_mcp_memory_project("", version=mcp_memory_version)
+
     if envkit_version and not envkit_dirs:
         findings += scan_envkit_project(".", version=envkit_version)[:1] \
             if _parse_version(envkit_version) is None or \

@@ -48,6 +48,15 @@ It checks, without changing anything:
   it does not detect your EnvKit app version by itself. Advisory:
   [advisories/CVE-2026-156561.md](advisories/CVE-2026-156561.md)
 
+- **mcp-memory-service CVE batch** (`--mcp-memory-dir`, repeatable, plus
+  `--mcp-memory-version`) — checks a project folder read-only for the
+  19 CVE ids VulnCheck published on 2026-12-22 (CVE-2026-157275 to
+  CVE-2026-157293, flaws already fixed upstream; 13.6.0 is the safe
+  line): version pins below 13.6.0, non-loopback
+  `MCP_SSE_HOST`/`MCP_HTTP_HOST`, and default/placeholder
+  `MCP_API_KEY` values (redacted, never printed). Advisory:
+  [advisories/mcp-memory-service-cve-wave-20261222.md](advisories/mcp-memory-service-cve-wave-20261222.md)
+
 Pure Python standard library. Output in English or Chinese (`--lang zh`),
 human-readable or `--json` for CI/agents.
 
@@ -71,6 +80,7 @@ local-ai-audit scan --all-ports          # also flag unknown exposed ports
 local-ai-audit scan --probe --json       # confirm unauthenticated access
 local-ai-audit scan --comfyui-dir ~/ComfyUI   # Easy-Use CVE-2026-155917 check
 local-ai-audit scan --envkit-dir ./project --envkit-version 1.0.12  # EnvKit CVE-2026-156561
+local-ai-audit scan --mcp-memory-dir ./project   # mcp-memory-service CVE batch, safe line 13.6.0
 ```
 
 Example:

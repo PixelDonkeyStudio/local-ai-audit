@@ -45,6 +45,14 @@ LM Studio 这些服务大多**没有内置鉴权**——绑在 `127.0.0.1` 上�
   应用版本。警告全文：
   [advisories/CVE-2026-156561.zh-CN.md](advisories/CVE-2026-156561.zh-CN.md)
 
+- **mcp-memory-service CVE 批次**（`--mcp-memory-dir`，可重复，加
+  `--mcp-memory-version`）——只读检查项目文件夹，对照 VulnCheck
+  2026-12-22 发布的 19 个 CVE 编号（CVE-2026-157275 至
+  CVE-2026-157293，漏洞上游早已修复；13.6.0 是安全线）：低于 13.6.0
+  的版本钉、非回环的 `MCP_SSE_HOST`/`MCP_HTTP_HOST`、默认/占位
+  `MCP_API_KEY`（脱敏、绝不打印原文）。警告全文：
+  [advisories/mcp-memory-service-cve-wave-20261222.zh-CN.md](advisories/mcp-memory-service-cve-wave-20261222.zh-CN.md)
+
 纯 Python 标准库。输出支持英文/中文（`--lang zh`），人类可读或
 `--json` 给 CI/agent 用。
 
@@ -68,6 +76,7 @@ local-ai-audit scan --all-ports          # 未知暴露端口也报
 local-ai-audit scan --probe --json       # 确认无鉴权访问
 local-ai-audit scan --comfyui-dir ~/ComfyUI   # Easy-Use CVE-2026-155917 检查
 local-ai-audit scan --envkit-dir ./project --envkit-version 1.0.12  # EnvKit CVE-2026-156561
+local-ai-audit scan --mcp-memory-dir ./project   # mcp-memory-service CVE 批次，安全线 13.6.0
 ```
 
 示例：

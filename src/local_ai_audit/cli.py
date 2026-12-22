@@ -66,6 +66,19 @@ def build_parser() -> argparse.ArgumentParser:
                        help="your EnvKit app version, e.g. 1.0.12; "
                             "versions before 1.0.13 are flagged "
                             "(CVE-2026-156561)")
+        p.add_argument("--mcp-memory-dir", action="append", default=[],
+                       metavar="PATH",
+                       help="project folder (or requirements/MCP config/"
+                            "compose file) to check read-only for the "
+                            "mcp-memory-service 2026-12-22 CVE batch "
+                            "(CVE-2026-157275 to CVE-2026-157293): version "
+                            "pins below 13.6.0, non-loopback "
+                            "MCP_SSE_HOST/MCP_HTTP_HOST, default/"
+                            "placeholder MCP_API_KEY (repeatable)")
+        p.add_argument("--mcp-memory-version", default=None,
+                       metavar="VERSION",
+                       help="your installed mcp-memory-service version, "
+                            "e.g. 11.9.0; versions below 13.6.0 are flagged")
         p.add_argument("--all-ports", action="store_true",
                        help="also report exposed ports that are not known "
                             "local-AI services")
@@ -87,6 +100,8 @@ def main(argv: list[str] | None = None) -> int:
         comfyui_dirs=args.comfyui_dir,
         envkit_dirs=args.envkit_dir,
         envkit_version=args.envkit_version,
+        mcp_memory_dirs=args.mcp_memory_dir,
+        mcp_memory_version=args.mcp_memory_version,
         all_ports=args.all_ports,
         probe=args.probe,
         check_env=not args.no_env,
