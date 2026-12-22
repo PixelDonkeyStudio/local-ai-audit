@@ -9,6 +9,7 @@ the network by default, and no credentials are ever sent or printed.
 from __future__ import annotations
 
 import ipaddress
+import json
 import os
 import re
 import socket
@@ -594,6 +595,193 @@ def scan_comfyui_easy_use(path: str | Path) -> list[Finding]:
     )]
 
 
+
+# --------------------------------------------------------------------------
+# EnvKit project-config check (CVE-2026-156561, read-only, never executes)
+# --------------------------------------------------------------------------
+# EnvKit before 1.0.13 could run repository-controlled envkit.json
+# processes and Composer/npm clone scripts without confirmation,
+# including via its MCP clone / apply_project_config actions.
+# This check only reads JSON files the user points at and lists the
+# commands verbatim (secrets redacted). It does not detect the EnvKit
+# app version by itself: pass --envkit-version with the version shown
+# in the app. Without it, commands are reported for review (medium);
+# with a vulnerable version they are high.
+
+_ENVKIT_FIXED = (1, 0, 13)
+_NPM_CLONE_SCRIPTS = ("preinstall", "install", "postinstall", "prepare",
+                      "prepublish", "prepack", "postpack")
+_COMPOSER_CLONE_SCRIPTS = ("post-root-package-install",
+                           "post-create-project-cmd", "pre-install-cmd",
+                           "post-install-cmd", "pre-update-cmd",
+                           "post-update-cmd", "pre-autoload-dump",
+                           "post-autoload-dump")
+
+
+def _commands_from(value) -> list[str]:
+    if isinstance(value, str):
+        return [value] if value.strip() else []
+    if isinstance(value, list):
+        out = []
+        for item in value:
+            out += _commands_from(item)
+        return out
+    if isinstance(value, dict):
+        out = []
+        for key in ("command", "commands", "cmd", "run", "script"):
+            if key in value:
+                out += _commands_from(value[key])
+        return out
+    return []
+
+
+def _envkit_commands(data: dict) -> list[tuple[str, str]]:
+    """(where, command) pairs from one parsed envkit.json object."""
+    out: list[tuple[str, str]] = []
+    processes = data.get("processes")
+    if isinstance(processes, list):
+        for i, proc in enumerate(processes):
+            label = proc.get("label", i) if isinstance(proc, dict) else i
+            for cmd in _commands_from(proc):
+                out.append((f"processes[{label}]", cmd))
+    tasks = data.get("tasks")
+    if isinstance(tasks, dict):
+        for name, task in tasks.items():
+            for cmd in _commands_from(task):
+                out.append((f"tasks.{name}", cmd))
+    elif isinstance(tasks, list):
+        for i, task in enumerate(tasks):
+            for cmd in _commands_from(task):
+                out.append((f"tasks[{i}]", cmd))
+    # blueprint / starter post-create hooks, any nesting level
+    def walk(node, trail, depth=0):
+        if depth > 32:
+            return
+        if isinstance(node, dict):
+            for key, val in node.items():
+                if key.lower() in ("postcreate", "post-create", "post_create"):
+                    for cmd in _commands_from(val):
+                        out.append((f"{trail}.{key}" if trail else key, cmd))
+                else:
+                    walk(val, f"{trail}.{key}" if trail else key, depth + 1)
+        elif isinstance(node, list):
+            for i, val in enumerate(node):
+                walk(val, f"{trail}[{i}]", depth + 1)
+    walk(data, "")
+    return out
+
+
+def scan_envkit_project(path: str | Path,
+                        version: str | None = None) -> list[Finding]:
+    """List repo-controlled commands EnvKit could run; never executes."""
+    base = Path(path)
+    root = base.parent if base.is_file() else base
+    parsed_version = _parse_version(version) if version else None
+    vulnerable = parsed_version is not None and parsed_version < _ENVKIT_FIXED
+    findings: list[Finding] = []
+    if version and parsed_version is None:
+        findings.append(Finding(
+            rule="envkit-version-unparsed", severity="low", category="version",
+            service="EnvKit", evidence=f"--envkit-version {version}",
+            message_en=(f"Could not parse EnvKit version '{version}'; "
+                        "CVE-2026-156561 affects versions before 1.0.13. "
+                        "Check the version in the app by hand."),
+            message_zh=(f"读不懂 EnvKit 版本 '{version}'；"
+                        "CVE-2026-156561 影响 1.0.13 之前的版本。"
+                        "请在应用里手动确认版本。"),
+            fix_en="Update EnvKit to 1.0.13 or later.",
+            fix_zh="把 EnvKit 更新到 1.0.13 或更高版本。"))
+    elif vulnerable:
+        findings.append(Finding(
+            rule="envkit-cve-2026-156561", severity="high", category="version",
+            service="EnvKit", evidence=f"EnvKit {version} (< 1.0.13)",
+            message_en=(f"EnvKit {version} is affected by CVE-2026-156561 "
+                        "(before 1.0.13): cloning or linking a repository "
+                        "could run its envkit.json processes and "
+                        "Composer/npm clone scripts without confirmation, "
+                        "including via the MCP clone / apply_project_config "
+                        "actions."),
+            message_zh=(f"EnvKit {version} 受 CVE-2026-156561 影响"
+                        "（1.0.13 之前）：克隆或 link 一个仓库，可能未经确认"
+                        "就执行它 envkit.json 里的 processes、以及 "
+                        "Composer/npm clone scripts，包括经 MCP 的 clone / "
+                        "apply_project_config 触发。"),
+            fix_en=("Update EnvKit to 1.0.13 or later before cloning or "
+                    "linking untrusted repositories."),
+            fix_zh="克隆或 link 不可信仓库前，先把 EnvKit 更新到 1.0.13 或更高版本。"))
+
+    severity = "high" if vulnerable else "medium"
+    targets: list[tuple[Path, str]] = []
+    for name in ("envkit.json", "envkit.local.json"):
+        targets.append((root / name, "envkit"))
+    targets.append((root / "composer.json", "composer"))
+    targets.append((root / "package.json", "npm"))
+    seen_any = False
+    for file_path, kind in targets:
+        if not file_path.is_file():
+            continue
+        seen_any = True
+        try:
+            data = json.loads(file_path.read_text(errors="replace"))
+        except (OSError, ValueError) as exc:
+            findings.append(Finding(
+                rule="envkit-config-unparsed", severity="low",
+                category="config", service="EnvKit",
+                evidence=f"{file_path}: {type(exc).__name__}",
+                message_en=(f"{file_path.name} could not be parsed as JSON, "
+                            "so its commands were not reviewed. Read it by "
+                            "hand before letting EnvKit apply it."),
+                message_zh=(f"{file_path.name} 不是可解析的 JSON，里面的命令"
+                            "没有被审查。让 EnvKit 应用它之前先手动读一遍。")))
+            continue
+        if not isinstance(data, dict):
+            continue
+        pairs: list[tuple[str, str]] = []
+        if kind == "envkit":
+            pairs = _envkit_commands(data)
+        else:
+            scripts = data.get("scripts")
+            wanted = (_COMPOSER_CLONE_SCRIPTS if kind == "composer"
+                      else _NPM_CLONE_SCRIPTS)
+            if isinstance(scripts, dict):
+                for name in wanted:
+                    for cmd in _commands_from(scripts.get(name)):
+                        pairs.append((f"scripts.{name}", cmd))
+        for where, cmd in pairs:
+            findings.append(Finding(
+                rule="envkit-repo-command", severity=severity,
+                category="config", service="EnvKit",
+                evidence=f"{file_path.name} {where}: {redact(cmd)}",
+                message_en=(f"Repository-controlled command in "
+                            f"{file_path.name} ({where}). "
+                            + ("EnvKit before 1.0.13 could run this "
+                               "without confirmation (CVE-2026-156561)."
+                               if vulnerable else
+                               "Read it before cloning/linking this "
+                               "project in EnvKit or letting an agent "
+                               "apply its config via MCP.")),
+                message_zh=(f"{file_path.name}（{where}）里有仓库自带命令。"
+                            + ("EnvKit 1.0.13 之前可能未经确认就执行它"
+                               "（CVE-2026-156561）。" if vulnerable else
+                               "在 EnvKit 里克隆/link 这个项目、或让 agent "
+                               "经 MCP 应用它的配置之前，先读一遍。")),
+                fix_en=("Update EnvKit to 1.0.13+, and only run commands "
+                        "you have read and trust."),
+                fix_zh="把 EnvKit 更新到 1.0.13+，只运行你读过且信任的命令。"))
+    if not seen_any:
+        findings.append(Finding(
+            rule="envkit-config-not-found", severity="info",
+            category="config", service="EnvKit", evidence=str(root),
+            message_en=(f"No envkit.json, composer.json or package.json "
+                        f"found in {root} — nothing to review. This does "
+                        "not check the EnvKit app version; pass "
+                        "--envkit-version for that."),
+            message_zh=(f"{root} 里没找到 envkit.json、composer.json 或 "
+                        "package.json——无可审查。这不检查 EnvKit 应用版本；"
+                        "查版本请加 --envkit-version。")))
+    return findings
+
+
 # --------------------------------------------------------------------------
 # Optional loopback probe (off by default)
 # --------------------------------------------------------------------------
@@ -641,6 +829,8 @@ def evaluate_probe(listener: Listener, probe: dict) -> Finding | None:
 
 def run_audit(*, config_paths: list[str] | None = None,
               comfyui_dirs: list[str] | None = None,
+              envkit_dirs: list[str] | None = None,
+              envkit_version: str | None = None,
               all_ports: bool = False, probe: bool = False,
               check_env: bool = True, check_sockets: bool = True,
               env: dict[str, str] | None = None,
@@ -678,6 +868,17 @@ def run_audit(*, config_paths: list[str] | None = None,
         except OSError as exc:
             incomplete = True
             reason = f"cannot read ComfyUI dir {path}: {exc.strerror or exc}"
+
+    for path in envkit_dirs or []:
+        try:
+            findings += scan_envkit_project(path, version=envkit_version)
+        except OSError as exc:
+            incomplete = True
+            reason = f"cannot read EnvKit project {path}: {exc.strerror or exc}"
+    if envkit_version and not envkit_dirs:
+        findings += scan_envkit_project(".", version=envkit_version)[:1] \
+            if _parse_version(envkit_version) is None or \
+            _parse_version(envkit_version) < _ENVKIT_FIXED else []
 
     if probe:
         seen_ports: set[int] = set()

@@ -40,6 +40,14 @@ It checks, without changing anything:
   isn't flagged as vulnerable. Advisory:
   [advisories/CVE-2026-155917.md](advisories/CVE-2026-155917.md)
 
+- **EnvKit project config** (`--envkit-dir`, repeatable, plus
+  `--envkit-version`) — lists repository-controlled commands in
+  `envkit.json` processes/tasks and Composer/npm clone scripts
+  (CVE-2026-156561: EnvKit before 1.0.13 could run them without
+  confirmation, including via MCP). Read-only, never executes them;
+  it does not detect your EnvKit app version by itself. Advisory:
+  [advisories/CVE-2026-156561.md](advisories/CVE-2026-156561.md)
+
 Pure Python standard library. Output in English or Chinese (`--lang zh`),
 human-readable or `--json` for CI/agents.
 
@@ -62,6 +70,7 @@ local-ai-audit scan --config comfyui.yaml --config run.bat
 local-ai-audit scan --all-ports          # also flag unknown exposed ports
 local-ai-audit scan --probe --json       # confirm unauthenticated access
 local-ai-audit scan --comfyui-dir ~/ComfyUI   # Easy-Use CVE-2026-155917 check
+local-ai-audit scan --envkit-dir ./project --envkit-version 1.0.12  # EnvKit CVE-2026-156561
 ```
 
 Example:

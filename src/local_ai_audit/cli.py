@@ -56,6 +56,16 @@ def build_parser() -> argparse.ArgumentParser:
                        help="ComfyUI folder (or custom_nodes, or the "
                             "ComfyUI-Easy-Use folder) to check read-only "
                             "against CVE-2026-155917 (repeatable)")
+        p.add_argument("--envkit-dir", action="append", default=[],
+                       metavar="PATH",
+                       help="project folder (or envkit.json) to review "
+                            "read-only for EnvKit CVE-2026-156561: lists "
+                            "envkit.json processes/tasks and Composer/npm "
+                            "clone scripts, never executes them (repeatable)")
+        p.add_argument("--envkit-version", default=None, metavar="VERSION",
+                       help="your EnvKit app version, e.g. 1.0.12; "
+                            "versions before 1.0.13 are flagged "
+                            "(CVE-2026-156561)")
         p.add_argument("--all-ports", action="store_true",
                        help="also report exposed ports that are not known "
                             "local-AI services")
@@ -75,6 +85,8 @@ def main(argv: list[str] | None = None) -> int:
     result = run_audit(
         config_paths=args.config,
         comfyui_dirs=args.comfyui_dir,
+        envkit_dirs=args.envkit_dir,
+        envkit_version=args.envkit_version,
         all_ports=args.all_ports,
         probe=args.probe,
         check_env=not args.no_env,

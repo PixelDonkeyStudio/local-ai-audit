@@ -38,6 +38,13 @@ LM Studio 这些服务大多**没有内置鉴权**——绑在 `127.0.0.1` 上�
   `py/libs/math.py`，打过补丁的 main 版不会被误报。警告全文：
   [advisories/CVE-2026-155917.zh-CN.md](advisories/CVE-2026-155917.zh-CN.md)
 
+- **EnvKit 项目配置**（`--envkit-dir`，可重复，加 `--envkit-version`）
+  ——列出 `envkit.json` processes/tasks 与 Composer/npm clone scripts
+  里的仓库自带命令（CVE-2026-156561：EnvKit 1.0.13 之前可能未经确认
+  就执行，包括经 MCP 触发）。只读，绝不执行；不会自己检测你的 EnvKit
+  应用版本。警告全文：
+  [advisories/CVE-2026-156561.zh-CN.md](advisories/CVE-2026-156561.zh-CN.md)
+
 纯 Python 标准库。输出支持英文/中文（`--lang zh`），人类可读或
 `--json` 给 CI/agent 用。
 
@@ -60,6 +67,7 @@ local-ai-audit scan --config comfyui.yaml --config run.bat
 local-ai-audit scan --all-ports          # 未知暴露端口也报
 local-ai-audit scan --probe --json       # 确认无鉴权访问
 local-ai-audit scan --comfyui-dir ~/ComfyUI   # Easy-Use CVE-2026-155917 检查
+local-ai-audit scan --envkit-dir ./project --envkit-version 1.0.12  # EnvKit CVE-2026-156561
 ```
 
 示例：
