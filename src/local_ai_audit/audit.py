@@ -34,6 +34,7 @@ KNOWN_SERVICES: dict[int, tuple[str, str]] = {
     3000: ("Open WebUI", "medium"),          # normally has auth
     8888: ("Jupyter", "critical"),           # code exec if tokenless
     9090: ("InvokeAI", "high"),
+    50052: ("llama.cpp ggml-rpc-server", "high"),  # unauthenticated RPC
 }
 
 SEVERITY_POINTS = {"critical": 40, "high": 25, "medium": 10, "low": 3, "info": 0}
@@ -1092,6 +1093,568 @@ def scan_mcp_memory_project(path: str | Path,
 
 
 # --------------------------------------------------------------------------
+# mcp-shell-server CVE-2026-85735 check (2026-12-22, read-only)
+# --------------------------------------------------------------------------
+# GHSA-56qh-7rgp-wfgr: before 1.1.2 the Git argument policy rejected
+# only selected execution-capable `git -c` config keys, so keys such
+# as core.fsmonitor / diff.external let a client that could influence
+# shell_execute arguments run arbitrary commands when git was allowed
+# via ALLOW_COMMANDS / ALLOW_PATTERNS (CVSS v4 7.7; disclosed and
+# fixed 2026-07-18, CVE published 2026-12-11, added to GitHub's
+# reviewed advisory database 2026-12-22). Later releases hardened
+# more argument paths (e.g. 1.1.12, 1.1.14); 1.1.15 was current on
+# PyPI on 2026-12-22, so below-1.1.15 gets an upgrade reminder.
+# This check only reads files the user points at. It does not run
+# git, does not probe a running server, and a clean result only
+# covers the files read -- it is not a guarantee.
+
+_MCP_SHELL_FIXED = (1, 1, 2)
+_MCP_SHELL_CURRENT = (1, 1, 15)
+_MCP_SHELL_FILES = (
+    "requirements.txt", "requirements-dev.txt", "pyproject.toml",
+    "Pipfile", "uv.lock", "poetry.lock", ".mcp.json", "mcp.json",
+    "claude_desktop_config.json", "docker-compose.yml",
+    "docker-compose.yaml", "compose.yml", "compose.yaml", ".env",
+)
+_MCP_SHELL_PIN = re.compile(
+    r"mcp[-_]shell[-_]server\s*(?:\[[\w,\-]+\])?\s*"
+    r"(===|==|~=|>=|<=|!=|<|>|@|:)?\s*v?(\d+\.\d+(?:\.\d+)?)?",
+    re.IGNORECASE)
+_ALLOW_LINE = re.compile(
+    r"(ALLOW_COMMANDS|ALLOWED_COMMANDS|ALLOW_PATTERNS)[\"']?\s*[:=]\s*"
+    r"[\"']?([^\"'\n}\]]+)", re.IGNORECASE)
+
+
+def _mcp_shell_version_finding(version: str, evidence: str) -> Finding:
+    parsed = _parse_version(
+        version if version.count(".") == 2 else version + ".0")
+    if parsed and parsed < _MCP_SHELL_FIXED:
+        return Finding(
+            rule="mcp-shell-server-cve-2026-85735", severity="high",
+            category="version", service="mcp-shell-server",
+            evidence=evidence,
+            message_en=(f"mcp-shell-server {version} is before 1.1.2 "
+                        "(CVE-2026-85735 / GHSA-56qh-7rgp-wfgr, CVSS "
+                        "v4 7.7). Its Git policy blocked only selected "
+                        "execution-capable `git -c` config keys, so "
+                        "keys such as core.fsmonitor or diff.external "
+                        "could launch arbitrary commands when git was "
+                        "allowlisted via ALLOW_COMMANDS/ALLOW_PATTERNS "
+                        "and a client could influence shell_execute "
+                        "arguments."),
+            message_zh=(f"mcp-shell-server {version} 在 1.1.2 之前"
+                        "（CVE-2026-85735 / GHSA-56qh-7rgp-wfgr，CVSS "
+                        "v4 7.7）。它的 Git 策略只拦了部分可执行命令的 "
+                        "`git -c` 配置项；当 git 在 ALLOW_COMMANDS/"
+                        "ALLOW_PATTERNS 白名单里、且客户端能影响 "
+                        "shell_execute 参数时，core.fsmonitor、"
+                        "diff.external 这类配置项就能启动任意命令。"),
+            fix_en=("Upgrade mcp-shell-server to 1.1.15 or later "
+                    "(1.1.2 fixes this CVE; 1.1.15 was current on "
+                    "PyPI on 2026-12-22). Until then, remove git from "
+                    "ALLOW_COMMANDS/ALLOW_PATTERNS."),
+            fix_zh=("把 mcp-shell-server 升级到 1.1.15 或更高"
+                    "（1.1.2 修这个 CVE；2026-12-22 PyPI 当前版 "
+                    "1.1.15）。升级前先把 git 从 ALLOW_COMMANDS/"
+                    "ALLOW_PATTERNS 里拿掉。"))
+    return Finding(
+        rule="mcp-shell-server-old-version", severity="low",
+        category="version", service="mcp-shell-server",
+        evidence=evidence,
+        message_en=(f"mcp-shell-server {version} is below 1.1.15 "
+                    "(current on PyPI on 2026-12-22). It is past the "
+                    "CVE-2026-85735 fix in 1.1.2, but later releases "
+                    "hardened more argument paths; upgrade when you "
+                    "can."),
+        message_zh=(f"mcp-shell-server {version} 低于 1.1.15"
+                    "（2026-12-22 PyPI 当前版）。它已过 1.1.2 的 "
+                    "CVE-2026-85735 修复，但后续版本又加固了更多参数"
+                    "路径；方便时升级。"),
+        fix_en="Upgrade mcp-shell-server to 1.1.15 or later.",
+        fix_zh="把 mcp-shell-server 升级到 1.1.15 或更高。")
+
+
+def _git_allowlisted(var: str, value: str) -> bool:
+    tokens = [t.strip().strip("\"'") for t in value.split(",")]
+    if var.upper() == "ALLOW_PATTERNS":
+        for token in tokens:
+            if not token or len(token) > 64:
+                continue  # cap hostile regex size; command names are short
+            try:
+                if re.fullmatch(token, "git"):
+                    return True
+            except re.error:
+                if token.lower() == "git":
+                    return True
+        return False
+    return any(t.lower() in ("git", "git.exe") for t in tokens)
+
+
+def scan_mcp_shell_text(text: str, source: str) -> list[Finding]:
+    findings: list[Finding] = []
+    seen_versions: set[str] = set()
+    pending_lock_name = False
+    for lineno, line in enumerate(text.splitlines(), 1):
+        stripped = line.strip()
+        if not stripped or stripped.startswith(("#", "//", ";")):
+            continue
+        if re.match(r'name\s*=\s*"mcp-shell-server"',
+                    stripped, re.IGNORECASE):
+            pending_lock_name = True
+            continue
+        if pending_lock_name:
+            vm = re.match(r'version\s*=\s*"(\d+\.\d+\.\d+)"', stripped)
+            if vm:
+                pending_lock_name = False
+                if vm.group(1) not in seen_versions:
+                    seen_versions.add(vm.group(1))
+                    parsed = _parse_version(vm.group(1))
+                    if parsed and parsed < _MCP_SHELL_CURRENT:
+                        findings.append(_mcp_shell_version_finding(
+                            vm.group(1),
+                            f"{source}:{lineno}: {redact(line)}"))
+                continue
+            if stripped.startswith("["):
+                pending_lock_name = False
+        for m in _MCP_SHELL_PIN.finditer(line):
+            op, version = m.group(1), m.group(2)
+            if version:
+                parsed = _parse_version(
+                    version if version.count(".") == 2 else version + ".0")
+                exact = op in ("==", "===", "@", ":", None) or (
+                    op == "~=" and version.count(".") == 2)
+                if parsed and parsed < _MCP_SHELL_CURRENT and exact:
+                    if version not in seen_versions:
+                        seen_versions.add(version)
+                        findings.append(_mcp_shell_version_finding(
+                            version, f"{source}:{lineno}: {redact(line)}"))
+                elif parsed and op in ("<", "<=") \
+                        and parsed <= _MCP_SHELL_FIXED:
+                    findings.append(Finding(
+                        rule="mcp-shell-server-cve-2026-85735",
+                        severity="high", category="version",
+                        service="mcp-shell-server",
+                        evidence=f"{source}:{lineno}: {redact(line)}",
+                        message_en=(f"This pin caps mcp-shell-server "
+                                    f"at or below the 1.1.2 fix "
+                                    f"({op}{version}); CVE-2026-85735 "
+                                    "lets allowlisted git run arbitrary "
+                                    "commands via unfiltered `git -c` "
+                                    "config keys before 1.1.2."),
+                        message_zh=(f"这个版本约束把 mcp-shell-server "
+                                    f"卡在 1.1.2 修复版或以下"
+                                    f"（{op}{version}）；CVE-2026-85735 "
+                                    "让白名单里的 git 在 1.1.2 之前能用"
+                                    "未过滤的 `git -c` 配置项执行任意命令。"),
+                        fix_en=("Allow mcp-shell-server 1.1.15 or later "
+                                "and upgrade."),
+                        fix_zh="放开到 mcp-shell-server 1.1.15 或更高并升级。"))
+            cap = re.search(r",\s*(<=?)\s*v?(\d+\.\d+(?:\.\d+)?)",
+                            line[m.end():])
+            if cap:
+                cap_v = cap.group(2)
+                cap_parsed = _parse_version(
+                    cap_v if cap_v.count(".") == 2 else cap_v + ".0")
+                if cap_parsed and cap_parsed <= _MCP_SHELL_FIXED:
+                    findings.append(Finding(
+                        rule="mcp-shell-server-cve-2026-85735",
+                        severity="high", category="version",
+                        service="mcp-shell-server",
+                        evidence=f"{source}:{lineno}: {redact(line)}",
+                        message_en=("This pin caps mcp-shell-server at "
+                                    "or below the 1.1.2 fix; "
+                                    "CVE-2026-85735 lets allowlisted "
+                                    "git run arbitrary commands via "
+                                    "unfiltered `git -c` config keys "
+                                    "before 1.1.2."),
+                        message_zh=("这个版本约束把 mcp-shell-server 卡在 "
+                                    "1.1.2 修复版或以下；CVE-2026-85735 "
+                                    "让白名单里的 git 在 1.1.2 之前能用"
+                                    "未过滤的 `git -c` 配置项执行任意命令。"),
+                        fix_en=("Allow mcp-shell-server 1.1.15 or later "
+                                "and upgrade."),
+                        fix_zh="放开到 mcp-shell-server 1.1.15 或更高并升级。"))
+            if not version and ("mcp-shell-server" in line.lower()
+                                or "mcp_shell_server" in line.lower()):
+                findings.append(Finding(
+                    rule="mcp-shell-server-version-unknown",
+                    severity="low", category="version",
+                    service="mcp-shell-server",
+                    evidence=f"{source}:{lineno}: {redact(line)}",
+                    message_en=("mcp-shell-server is referenced here "
+                                "without a version. Before 1.1.2, "
+                                "allowlisted git could run arbitrary "
+                                "commands via unfiltered `git -c` "
+                                "config keys (CVE-2026-85735); check "
+                                "the installed version by hand."),
+                    message_zh=("这里引用了 mcp-shell-server 但没写版本。"
+                                "1.1.2 之前，白名单里的 git 能用未过滤的 "
+                                "`git -c` 配置项执行任意命令"
+                                "（CVE-2026-85735）；请手动确认已装版本。"),
+                    fix_en="Pin or upgrade to mcp-shell-server 1.1.15+.",
+                    fix_zh="固定或升级到 mcp-shell-server 1.1.15+。"))
+                break
+        for var, value in _ALLOW_LINE.findall(line):
+            if _git_allowlisted(var, _shell_default(value.strip())):
+                findings.append(Finding(
+                    rule="mcp-shell-server-git-allowlisted",
+                    severity="medium", category="config",
+                    service="mcp-shell-server",
+                    evidence=f"{source}:{lineno}: {var} includes git",
+                    message_en=(f"{var} allowlists git for "
+                                "mcp-shell-server. Allowlisting a "
+                                "command is authority delegation, not "
+                                "a sandbox; before 1.1.2 this exact "
+                                "setup was exploitable via unfiltered "
+                                "`git -c` config keys "
+                                "(CVE-2026-85735)."),
+                    message_zh=(f"{var} 把 git 放进了 mcp-shell-server "
+                                "白名单。白名单是授权委托、不是沙箱；"
+                                "1.1.2 之前正是这个配置能被未过滤的 "
+                                "`git -c` 配置项利用（CVE-2026-85735）。"),
+                    fix_en=("Keep mcp-shell-server at 1.1.15 or later, "
+                            "and drop git from the allowlist if the "
+                            "agent does not need it."),
+                    fix_zh=("mcp-shell-server 保持 1.1.15 或更高；"
+                            "agent 不需要 git 就把它从白名单拿掉。")))
+    return findings
+
+
+def scan_mcp_shell_project(path: str | Path,
+                           version: str | None = None) -> list[Finding]:
+    """Read-only check of one folder/file for CVE-2026-85735."""
+    base = Path(path)
+    findings: list[Finding] = []
+    if version:
+        parsed = _parse_version(version)
+        if parsed is None:
+            findings.append(Finding(
+                rule="mcp-shell-server-version-unparsed", severity="low",
+                category="version", service="mcp-shell-server",
+                evidence=f"--mcp-shell-version {version}",
+                message_en=(f"Could not parse mcp-shell-server version "
+                            f"'{version}'; CVE-2026-85735 is fixed in "
+                            "1.1.2 and 1.1.15 was current on "
+                            "2026-12-22."),
+                message_zh=(f"读不懂 mcp-shell-server 版本 '{version}'；"
+                            "CVE-2026-85735 在 1.1.2 修复，2026-12-22 "
+                            "当前版 1.1.15。"),
+                fix_en="Upgrade to 1.1.15 or later.",
+                fix_zh="升级到 1.1.15 或更高。"))
+        elif parsed < _MCP_SHELL_CURRENT:
+            findings.append(_mcp_shell_version_finding(
+                version, f"--mcp-shell-version {version}"))
+    targets: list[Path] = []
+    if base.is_file():
+        targets = [base]
+    elif base.is_dir():
+        targets = [base / name for name in _MCP_SHELL_FILES]
+        targets += sorted(base.glob("requirements*.txt"))
+    seen_any = False
+    for file_path in dict.fromkeys(targets):
+        if not file_path.is_file():
+            continue
+        seen_any = True
+        findings += scan_mcp_shell_text(
+            file_path.read_text(errors="replace"), str(file_path))
+    if not seen_any and not version:
+        findings.append(Finding(
+            rule="mcp-shell-server-config-not-found", severity="info",
+            category="config", service="mcp-shell-server",
+            evidence=str(base),
+            message_en=(f"No requirements/pyproject/MCP config/compose/"
+                        f".env file found in {base} — nothing to check. "
+                        "This only reads files you point it at; pass "
+                        "--mcp-shell-version to check a version."),
+            message_zh=(f"{base} 里没找到 requirements/pyproject/MCP 配置/"
+                        "compose/.env 文件——无可查。这只读你指定的文件；"
+                        "查版本请加 --mcp-shell-version。")))
+    return findings
+
+
+
+# --------------------------------------------------------------------------
+# FastMCP 2026-12-22 advisories check (read-only)
+# --------------------------------------------------------------------------
+# Five GHSA published 2026-12-22, fixed 3.4.17 / 4.2.11 (PyPI current
+# 4.2.11 for fastmcp/fastmcp-slim/fastmcp-tasks on 2026-12-23).
+# Lead GHSA-c2xp-w798-5c6j CVSS 3.1 8.8: malicious MCP server ->
+# client code execution; fastmcp >=2.10.0 <3.4.17 / >=4.0.0a1 <4.2.11,
+# fastmcp-slim >=3.3.0b1 <3.4.17 / >=4.0.0a1 <4.2.11. Highs:
+# GHSA-6hqr-xhrp-282v session data (4.1.2-<4.2.11), GHSA-rr78-9cpj-xghq
+# background-task auth (fastmcp-tasks 4.0.0a1-<4.2.11; fastmcp/slim
+# 3.0.0/3.3.0b1-<3.4.17). No patched 2.x release. Reads files only.
+
+_FASTMCP_FILES = _MCP_SHELL_FILES
+_FASTMCP_PIN = re.compile(
+    r"(fastmcp(?:[-_](?:slim|tasks))?)\s*(?:\[[\w,\-]+\])?\s*"
+    r"(===|==|~=|>=|<=|!=|<|>|@|:)?\s*v?"
+    r"(\d+\.\d+(?:\.\d+)?(?:a|b|rc)?\d*)?",
+    re.IGNORECASE)
+
+
+def _parse_pre_version(text):
+    m = re.fullmatch(r"v?(\d+)\.(\d+)(?:\.(\d+))?(a|b|rc)?(\d*)"
+                     r"(?:\.post\d+|\.dev\d+|\+[\w.]+)?", text.strip(), re.I)
+    if not m:
+        return None
+    stage = {"a": 0, "b": 1, "rc": 2, None: 3}[(m.group(4) or "").lower() or None]
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3) or 0),
+            stage, int(m.group(5) or 0))
+
+
+def _fastmcp_finding(pkg, version, evidence):
+    v = _parse_pre_version(version)
+    if v is None:
+        return None
+    if v[0] == 2:
+        sev, why_en, why_zh = "high", "the 2.x line got no patched release", "2.x 线没有补丁版"
+    elif v[0] == 3 and v < (3, 4, 17, 3, 0):
+        sev, why_en, why_zh = "high", "below the 3.4.17 fix", "低于 3.4.17 修复版"
+    elif v[0] == 4 and v < (4, 2, 11, 3, 0):
+        sev, why_en, why_zh = "high", "below the 4.2.11 fix", "低于 4.2.11 修复版"
+    elif v[0] < 2:
+        sev, why_en, why_zh = "low", "older than the advisory ranges; check by hand", "早于公告范围，请手动确认"
+    else:
+        return None
+    return Finding(
+        rule="fastmcp-2026-12-22-advisories", severity=sev,
+        category="version", service=pkg, evidence=evidence,
+        message_en=(f"{pkg} {version} is {why_en} for the 2026-12-22 "
+                    "FastMCP advisories (lead GHSA-c2xp-w798-5c6j, CVSS "
+                    "3.1 8.8: a malicious MCP server could make the "
+                    "client execute code; plus session-data and "
+                    "background-task authorization highs)."),
+        message_zh=(f"{pkg} {version} {why_zh}（2026-12-22 FastMCP "
+                    "公告；最重 GHSA-c2xp-w798-5c6j，CVSS 3.1 8.8："
+                    "恶意 MCP 服务器能让客户端执行代码；另有会话数据、"
+                    "后台任务鉴权两条 High）。"),
+        fix_en=("Upgrade fastmcp, fastmcp-slim and fastmcp-tasks "
+                "together to 4.2.11 or later (3.x line: 3.4.17 or "
+                "later). 2.x users must move lines; do not connect "
+                "an unpatched client to untrusted MCP servers."),
+        fix_zh=("fastmcp、fastmcp-slim、fastmcp-tasks 一起升级到 "
+                "4.2.11 或更高（3.x 线 3.4.17 或更高）。2.x 必须换线；"
+                "未打补丁的客户端不要连不可信 MCP 服务器。"))
+
+
+def scan_fastmcp_text(text, source):
+    findings, seen, pending = [], set(), None
+    for lineno, line in enumerate(text.splitlines(), 1):
+        stripped = line.strip()
+        if not stripped or stripped.startswith(("#", "//", ";")):
+            continue
+        im = re.search(r'name\s*=\s*"(fastmcp(?:-(?:slim|tasks))?)"[^\n]*?version\s*=\s*"([\d.]+(?:a|b|rc)?\d*)"', stripped, re.I)
+        if im:
+            f = _fastmcp_finding(im.group(1).lower(), im.group(2),
+                                 f"{source}:{lineno}: {redact(line)}")
+            if f:
+                findings.append(f)
+            continue
+        nm = re.match(r'name\s*=\s*"(fastmcp(?:-(?:slim|tasks))?)"', stripped, re.I)
+        if nm:
+            pending = nm.group(1).lower(); continue
+        if pending:
+            vm = re.match(r'version\s*=\s*"([\d.]+(?:a|b|rc)?\d*)"', stripped)
+            if vm:
+                f = _fastmcp_finding(pending, vm.group(1), f"{source}:{lineno}: {redact(line)}")
+                if f and (pending, vm.group(1)) not in seen:
+                    seen.add((pending, vm.group(1))); findings.append(f)
+                pending = None; continue
+            if stripped.startswith("["):
+                pending = None
+        for m in _FASTMCP_PIN.finditer(line):
+            pkg = m.group(1).lower().replace("_", "-")
+            op, version = m.group(2), m.group(3)
+            if version and op in ("==", "===", "@", ":", None, "~="):
+                f = _fastmcp_finding(pkg, version, f"{source}:{lineno}: {redact(line)}")
+                if f and (pkg, version) not in seen:
+                    seen.add((pkg, version)); findings.append(f)
+            for cap in re.finditer(
+                    r",\s*(<=?)\s*v?(\d+\.\d+(?:\.\d+)?(?:a|b|rc)?\d*)",
+                    line[m.end():]):
+                if op in ("<", "<="):
+                    break
+                cv = _parse_pre_version(cap.group(2))
+                floor = (4, 2, 11, 3, 0) if cv and cv[0] >= 4 else (3, 4, 17, 3, 0)
+                capped = cv and (cv <= floor if cap.group(1) == "<"
+                                 else cv < floor)
+                if capped:
+                    findings.append(Finding(
+                        rule="fastmcp-2026-12-22-advisories", severity="high",
+                        category="version", service=pkg,
+                        evidence=f"{source}:{lineno}: {redact(line)}",
+                        message_en=f"This pin caps {pkg} at/below the 2026-12-22 fix ({cap.group(1)}{cap.group(2)}).",
+                        message_zh=f"这个约束把 {pkg} 卡在 2026-12-22 修复版或以下（{cap.group(1)}{cap.group(2)}）。",
+                        fix_en="Allow 4.2.11+ (3.x: 3.4.17+) for fastmcp/fastmcp-slim/fastmcp-tasks and upgrade.",
+                        fix_zh="放开到 4.2.11+（3.x：3.4.17+），三包一起升级。"))
+            if version and op in ("<", "<="):
+                v = _parse_pre_version(version)
+                floor = (4, 2, 11, 3, 0) if v and v[0] >= 4 else (3, 4, 17, 3, 0)
+                capped = v and (v <= floor if op == "<" else v < floor)
+                if capped:
+                    findings.append(Finding(
+                        rule="fastmcp-2026-12-22-advisories", severity="high",
+                        category="version", service=pkg,
+                        evidence=f"{source}:{lineno}: {redact(line)}",
+                        message_en=f"This pin caps {pkg} at/below the 2026-12-22 fix ({op}{version}).",
+                        message_zh=f"这个约束把 {pkg} 卡在 2026-12-22 修复版或以下（{op}{version}）。",
+                        fix_en="Allow 4.2.11+ (3.x: 3.4.17+) for fastmcp/fastmcp-slim/fastmcp-tasks and upgrade.",
+                        fix_zh="放开到 4.2.11+（3.x：3.4.17+），三包一起升级。"))
+            if not version:
+                findings.append(Finding(
+                    rule="fastmcp-version-unknown", severity="low",
+                    category="version", service=pkg,
+                    evidence=f"{source}:{lineno}: {redact(line)}",
+                    message_en=f"{pkg} referenced without a version; check it is 4.2.11+ (3.x: 3.4.17+), never 2.x.",
+                    message_zh=f"{pkg} 没写版本；确认是 4.2.11+（3.x：3.4.17+），不要停在 2.x。",
+                    fix_en="Pin fastmcp/fastmcp-slim/fastmcp-tasks to 4.2.11+.",
+                    fix_zh="把 fastmcp/fastmcp-slim/fastmcp-tasks 固定到 4.2.11+。"))
+                break
+    return findings
+
+
+def scan_fastmcp_project(path, version=None):
+    base, findings = Path(path), []
+    if version:
+        f = _fastmcp_finding("fastmcp", version, f"--fastmcp-version {version}")
+        if _parse_pre_version(version) is None:
+            findings.append(Finding(
+                rule="fastmcp-version-unparsed", severity="low", category="version",
+                service="fastmcp", evidence=f"--fastmcp-version {version}",
+                message_en=f"Could not parse fastmcp version '{version}'; safe lines are 3.4.17+ / 4.2.11+.",
+                message_zh=f"读不懂 fastmcp 版本 '{version}'；安全线 3.4.17+ / 4.2.11+。",
+                fix_en="Upgrade to 4.2.11 or later.", fix_zh="升级到 4.2.11 或更高。"))
+        elif f:
+            findings.append(f)
+    targets = [base] if base.is_file() else \
+        [base / n for n in _FASTMCP_FILES] + sorted(base.glob("requirements*.txt")) if base.is_dir() else []
+    seen_any = False
+    for fp in dict.fromkeys(targets):
+        if fp.is_file():
+            seen_any = True
+            findings += scan_fastmcp_text(fp.read_text(errors="replace"), str(fp))
+    if not seen_any and not version:
+        findings.append(Finding(
+            rule="fastmcp-config-not-found", severity="info", category="config",
+            service="fastmcp", evidence=str(base),
+            message_en=f"No requirements/pyproject/MCP config/compose/.env file in {base} — nothing to check. Pass --fastmcp-version to check a version.",
+            message_zh=f"{base} 里没找到可查文件——无可查。查版本请加 --fastmcp-version。"))
+    return findings
+
+
+# --------------------------------------------------------------------------
+# llama.cpp ggml-rpc CVE-2026-158483 check (read-only, no probing)
+# --------------------------------------------------------------------------
+# Published 2026-12-23, CVSS v3.1 8.6 / v4 8.8: llama.cpp through
+# b13638, rpc_server::deserialize_tensor() heap OOB read/write via
+# undersized nb[0] strides, unauthenticated. No fixed version in the
+# CVE record, no KEV/public exploit in sources read 2026-12-23.
+# Distinct from CVE-2026-155920. This check never connects to an RPC
+# server: it reads files you point at, a build number you pass, and
+# (in the main scan) the local listening-socket table for port 50052.
+
+_GGML_RPC_AFFECTED_BUILD = 13638
+_GGML_RPC_LINE = re.compile(
+    r"(ggml[-_]?rpc[-_]?server|(?<![a-z])rpc[-_]?server|GGML_RPC|--rpc\b)", re.I)
+_GGML_RPC_BIND = re.compile(
+    r"(0\.0\.0\.0|::|\[::\]|\d{1,3}(?:\.\d{1,3}){3})(?:\s*[: ]\s*|\s+-\w+\s+)(50052|\d{2,5})")
+
+
+def _ggml_rpc_build_finding(build, evidence):
+    return Finding(
+        rule="ggml-rpc-cve-2026-158483", severity="high", category="version",
+        service="llama.cpp ggml-rpc-server", evidence=evidence,
+        message_en=(f"llama.cpp build b{build} is at/below b13638 "
+                    "(CVE-2026-158483, CVSS v3.1 8.6): ggml-rpc "
+                    "deserialize_tensor heap out-of-bounds read/write, "
+                    "unauthenticated. No fixed version was listed in "
+                    "the CVE record on 2026-12-23."),
+        message_zh=(f"llama.cpp build b{build} 在 b13638 或以下"
+                    "（CVE-2026-158483，CVSS v3.1 8.6）：ggml-rpc "
+                    "deserialize_tensor 堆越界读写、无鉴权。2026-12-23 "
+                    "CVE 记录里还没有修复版。"),
+        fix_en=("Do not expose ggml-rpc-server beyond trusted hosts: "
+                "bind loopback or a private VPN/firewall allowlist, "
+                "and upgrade once a fixed build is confirmed."),
+        fix_zh=("不要把 ggml-rpc-server 暴露给不可信主机：只绑回环，"
+                "或放 VPN/防火墙白名单后面；修复版确认后升级。"))
+
+
+def scan_ggml_rpc_text(text, source):
+    findings = []
+    for lineno, line in enumerate(text.splitlines(), 1):
+        if not _GGML_RPC_LINE.search(line):
+            continue
+        bm = re.search(r"(?:\bb|build[:= ]+|LLAMA_BUILD=)(\d{4,6})\b", line, re.I)
+        if bm and int(bm.group(1)) <= _GGML_RPC_AFFECTED_BUILD:
+            findings.append(_ggml_rpc_build_finding(int(bm.group(1)), f"{source}:{lineno}: {redact(line)}"))
+        for host, port in _GGML_RPC_BIND.findall(line):
+            if not (host.startswith("127.") or host in ("::1", "[::1]", "localhost")):
+                findings.append(Finding(
+                    rule="ggml-rpc-exposed-bind", severity="high",
+                    category="config", service="llama.cpp ggml-rpc-server",
+                    evidence=f"{source}:{lineno}: bind {host}:{port}",
+                    message_en=(f"ggml-rpc appears bound to {host}:{port}, "
+                                "beyond loopback. The RPC server has no "
+                                "authentication and CVE-2026-158483 "
+                                "(through b13638) is unauthenticated "
+                                "heap corruption/crash."),
+                    message_zh=(f"ggml-rpc 看起来绑在 {host}:{port}，超出"
+                                "回环。RPC 服务器无鉴权，CVE-2026-158483"
+                                "（至 b13638）是未授权堆损坏/崩溃。"),
+                    fix_en="Bind 127.0.0.1 only, or restrict to trusted hosts via VPN/firewall.",
+                    fix_zh="只绑 127.0.0.1，或用 VPN/防火墙只放可信主机。"))
+                break
+        else:
+            if not bm:
+                findings.append(Finding(
+                    rule="ggml-rpc-present", severity="medium",
+                    category="config", service="llama.cpp ggml-rpc-server",
+                    evidence=f"{source}:{lineno}: {redact(line)}",
+                    message_en=("ggml-rpc-server is referenced here. It is "
+                                "unauthenticated by design; keep it on "
+                                "loopback/trusted hosts only and check "
+                                "the build (CVE-2026-158483 through b13638)."),
+                    message_zh=("这里引用了 ggml-rpc-server。它本身无鉴权；"
+                                "只放回环/可信主机，并确认 build"
+                                "（CVE-2026-158483 至 b13638）。"),
+                    fix_en="Bind loopback/trusted only; pass --ggml-rpc-build to check the build.",
+                    fix_zh="只绑回环/可信主机；用 --ggml-rpc-build 查 build。"))
+    return findings
+
+
+def scan_ggml_rpc_project(path, build=None):
+    base, findings = Path(path), []
+    if build:
+        m = re.search(r"(\d{4,6})", str(build))
+        if not m:
+            findings.append(Finding(
+                rule="ggml-rpc-build-unparsed", severity="low", category="version",
+                service="llama.cpp ggml-rpc-server", evidence=f"--ggml-rpc-build {build}",
+                message_en=f"Could not parse llama.cpp build '{build}'; CVE-2026-158483 affects through b13638.",
+                message_zh=f"读不懂 llama.cpp build '{build}'；CVE-2026-158483 影响至 b13638。",
+                fix_en="Check `llama-server --version` output build number.",
+                fix_zh="看 `llama-server --version` 的 build 号。"))
+        elif int(m.group(1)) <= _GGML_RPC_AFFECTED_BUILD:
+            findings.append(_ggml_rpc_build_finding(int(m.group(1)), f"--ggml-rpc-build {build}"))
+    targets = [base] if base.is_file() else \
+        [base / n for n in _MCP_SHELL_FILES] + sorted(base.glob("*.sh")) + sorted(base.glob("*.bat")) + sorted(base.glob("*.ps1")) if base.is_dir() else []
+    seen_any = False
+    for fp in dict.fromkeys(targets):
+        if fp.is_file():
+            seen_any = True
+            findings += scan_ggml_rpc_text(fp.read_text(errors="replace"), str(fp))
+    if not seen_any and not build:
+        findings.append(Finding(
+            rule="ggml-rpc-config-not-found", severity="info", category="config",
+            service="llama.cpp ggml-rpc-server", evidence=str(base),
+            message_en=f"No config/script file in {base} — nothing to check. This never connects to an RPC server; pass --ggml-rpc-build to check a build.",
+            message_zh=f"{base} 里没找到可查文件——无可查。本检查绝不连接 RPC 服务器；查 build 请加 --ggml-rpc-build。"))
+    return findings
+
+
+# --------------------------------------------------------------------------
 # Optional loopback probe (off by default)
 # --------------------------------------------------------------------------
 
@@ -1142,6 +1705,12 @@ def run_audit(*, config_paths: list[str] | None = None,
               envkit_version: str | None = None,
               mcp_memory_dirs: list[str] | None = None,
               mcp_memory_version: str | None = None,
+              mcp_shell_dirs: list[str] | None = None,
+              mcp_shell_version: str | None = None,
+              fastmcp_dirs: list[str] | None = None,
+              fastmcp_version: str | None = None,
+              ggml_rpc_dirs: list[str] | None = None,
+              ggml_rpc_build: str | None = None,
               all_ports: bool = False, probe: bool = False,
               check_env: bool = True, check_sockets: bool = True,
               env: dict[str, str] | None = None,
@@ -1195,6 +1764,31 @@ def run_audit(*, config_paths: list[str] | None = None,
             reason = f"cannot read mcp-memory-service project {path}: {exc.strerror or exc}"
     if mcp_memory_version and not mcp_memory_dirs:
         findings += scan_mcp_memory_project("", version=mcp_memory_version)
+    for path in mcp_shell_dirs or []:
+        try:
+            findings += scan_mcp_shell_project(
+                path, version=mcp_shell_version)
+        except OSError as exc:
+            incomplete = True
+            reason = f"cannot read mcp-shell-server project {path}: {exc.strerror or exc}"
+    if mcp_shell_version and not mcp_shell_dirs:
+        findings += scan_mcp_shell_project("", version=mcp_shell_version)
+    for path in fastmcp_dirs or []:
+        try:
+            findings += scan_fastmcp_project(path, version=fastmcp_version)
+        except OSError as exc:
+            incomplete = True
+            reason = f"cannot read FastMCP project {path}: {exc.strerror or exc}"
+    if fastmcp_version and not fastmcp_dirs:
+        findings += scan_fastmcp_project("", version=fastmcp_version)
+    for path in ggml_rpc_dirs or []:
+        try:
+            findings += scan_ggml_rpc_project(path, build=ggml_rpc_build)
+        except OSError as exc:
+            incomplete = True
+            reason = f"cannot read ggml-rpc project {path}: {exc.strerror or exc}"
+    if ggml_rpc_build and not ggml_rpc_dirs:
+        findings += scan_ggml_rpc_project("", build=ggml_rpc_build)
 
     if envkit_version and not envkit_dirs:
         findings += scan_envkit_project(".", version=envkit_version)[:1] \

@@ -79,6 +79,40 @@ def build_parser() -> argparse.ArgumentParser:
                        metavar="VERSION",
                        help="your installed mcp-memory-service version, "
                             "e.g. 11.9.0; versions below 13.6.0 are flagged")
+        p.add_argument("--mcp-shell-dir", action="append", default=[],
+                       metavar="PATH",
+                       help="project folder (or requirements/MCP config/"
+                            "compose file) to check read-only for "
+                            "mcp-shell-server CVE-2026-85735 "
+                            "(GHSA-56qh-7rgp-wfgr): version pins below "
+                            "1.1.2, upgrade reminder below 1.1.15, and "
+                            "git in ALLOW_COMMANDS/ALLOW_PATTERNS "
+                            "(repeatable)")
+        p.add_argument("--mcp-shell-version", default=None,
+                       metavar="VERSION",
+                       help="your installed mcp-shell-server version, "
+                            "e.g. 1.1.1; versions below 1.1.2 are "
+                            "flagged for CVE-2026-85735")
+        p.add_argument("--fastmcp-dir", action="append", default=[],
+                       metavar="PATH",
+                       help="project folder to check read-only for the "
+                            "FastMCP 2026-12-22 advisories (lead "
+                            "GHSA-c2xp-w798-5c6j): fastmcp/fastmcp-slim/"
+                            "fastmcp-tasks pins below 3.4.17/4.2.11 and "
+                            "any 2.x (repeatable)")
+        p.add_argument("--fastmcp-version", default=None, metavar="VERSION",
+                       help="your installed fastmcp version, e.g. 2.14.0; "
+                            "2.x and below 3.4.17/4.2.11 are flagged")
+        p.add_argument("--ggml-rpc-dir", action="append", default=[],
+                       metavar="PATH",
+                       help="folder to check read-only for llama.cpp "
+                            "ggml-rpc CVE-2026-158483: rpc-server "
+                            "references, non-loopback binds, build "
+                            "<=b13638; never connects to the server "
+                            "(repeatable)")
+        p.add_argument("--ggml-rpc-build", default=None, metavar="BUILD",
+                       help="your llama.cpp build, e.g. b13638; builds "
+                            "at/below b13638 are flagged")
         p.add_argument("--all-ports", action="store_true",
                        help="also report exposed ports that are not known "
                             "local-AI services")
@@ -102,6 +136,12 @@ def main(argv: list[str] | None = None) -> int:
         envkit_version=args.envkit_version,
         mcp_memory_dirs=args.mcp_memory_dir,
         mcp_memory_version=args.mcp_memory_version,
+        mcp_shell_dirs=args.mcp_shell_dir,
+        mcp_shell_version=args.mcp_shell_version,
+        fastmcp_dirs=args.fastmcp_dir,
+        fastmcp_version=args.fastmcp_version,
+        ggml_rpc_dirs=args.ggml_rpc_dir,
+        ggml_rpc_build=args.ggml_rpc_build,
         all_ports=args.all_ports,
         probe=args.probe,
         check_env=not args.no_env,

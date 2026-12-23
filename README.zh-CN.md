@@ -53,6 +53,29 @@ LM Studio 这些服务大多**没有内置鉴权**——绑在 `127.0.0.1` 上�
   `MCP_API_KEY`（脱敏、绝不打印原文）。警告全文：
   [advisories/mcp-memory-service-cve-wave-20261222.zh-CN.md](advisories/mcp-memory-service-cve-wave-20261222.zh-CN.md)
 
+- **mcp-shell-server CVE-2026-85735**（`--mcp-shell-dir`，可重复，加
+  `--mcp-shell-version`）——只读检查项目文件夹，对照
+  GHSA-56qh-7rgp-wfgr（1.1.2 之前，白名单里的 git 能用未过滤的
+  `git -c` 配置项如 `core.fsmonitor` 执行任意命令）：低于 1.1.2 的
+  版本钉、低于 1.1.15（2026-12-22 PyPI 当前版）的升级提醒、以及
+  `ALLOW_COMMANDS`/`ALLOW_PATTERNS` 里的 git。警告全文：
+  [advisories/CVE-2026-85735.zh-CN.md](advisories/CVE-2026-85735.zh-CN.md)
+
+- **FastMCP 2026-12-22 公告**（`--fastmcp-dir`，可重复，加
+  `--fastmcp-version`）——只读检查项目文件夹，对照 3.4.17/4.2.11
+  修复的五条 GHSA（最重 GHSA-c2xp-w798-5c6j，CVSS 3.1 8.8，恶意
+  MCP 服务器→客户端代码执行）：低于修复线的
+  fastmcp/fastmcp-slim/fastmcp-tasks 版本钉和任何 2.x（2.x 无补丁
+  版）。警告全文：
+  [advisories/fastmcp-2026-12-22.zh-CN.md](advisories/fastmcp-2026-12-22.zh-CN.md)
+
+- **llama.cpp ggml-rpc CVE-2026-158483**（`--ggml-rpc-dir`，可重复，
+  加 `--ggml-rpc-build`；主扫描含 50052 端口）——b13638 及以下
+  `deserialize_tensor()` 未授权堆越界，2026-12-23 尚无修复版。
+  标记非回环绑定和 b13638 及以下 build；绝不连接 RPC 服务器。
+  警告全文：
+  [advisories/CVE-2026-158483.zh-CN.md](advisories/CVE-2026-158483.zh-CN.md)
+
 纯 Python 标准库。输出支持英文/中文（`--lang zh`），人类可读或
 `--json` 给 CI/agent 用。
 
@@ -77,6 +100,9 @@ local-ai-audit scan --probe --json       # 确认无鉴权访问
 local-ai-audit scan --comfyui-dir ~/ComfyUI   # Easy-Use CVE-2026-155917 检查
 local-ai-audit scan --envkit-dir ./project --envkit-version 1.0.12  # EnvKit CVE-2026-156561
 local-ai-audit scan --mcp-memory-dir ./project   # mcp-memory-service CVE 批次，安全线 13.6.0
+local-ai-audit scan --mcp-shell-dir ./project    # mcp-shell-server CVE-2026-85735，1.1.2 修复
+local-ai-audit scan --fastmcp-dir ./project      # FastMCP 2026-12-22 公告，3.4.17/4.2.11 修复
+local-ai-audit scan --ggml-rpc-build b13638      # llama.cpp ggml-rpc CVE-2026-158483，至 b13638
 ```
 
 示例：

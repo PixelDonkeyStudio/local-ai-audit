@@ -57,6 +57,31 @@ It checks, without changing anything:
   `MCP_API_KEY` values (redacted, never printed). Advisory:
   [advisories/mcp-memory-service-cve-wave-20261222.md](advisories/mcp-memory-service-cve-wave-20261222.md)
 
+- **mcp-shell-server CVE-2026-85735** (`--mcp-shell-dir`, repeatable,
+  plus `--mcp-shell-version`) — checks a project folder read-only for
+  GHSA-56qh-7rgp-wfgr (before 1.1.2, allowlisted git could run
+  arbitrary commands via unfiltered `git -c` config keys such as
+  `core.fsmonitor`): version pins below 1.1.2, an upgrade reminder
+  below 1.1.15 (current on PyPI on 2026-12-22), and git in
+  `ALLOW_COMMANDS`/`ALLOW_PATTERNS`. Advisory:
+  [advisories/CVE-2026-85735.md](advisories/CVE-2026-85735.md)
+
+- **FastMCP 2026-12-22 advisories** (`--fastmcp-dir`, repeatable, plus
+  `--fastmcp-version`) — checks a project folder read-only for the
+  five GHSA fixed in 3.4.17/4.2.11 (lead GHSA-c2xp-w798-5c6j, CVSS
+  3.1 8.8, malicious MCP server → client code execution):
+  fastmcp/fastmcp-slim/fastmcp-tasks pins below the floors and any
+  2.x (no patched 2.x release). Advisory:
+  [advisories/fastmcp-2026-12-22.md](advisories/fastmcp-2026-12-22.md)
+
+- **llama.cpp ggml-rpc CVE-2026-158483** (`--ggml-rpc-dir`, repeatable,
+  plus `--ggml-rpc-build`; port 50052 in the main socket scan) —
+  unauthenticated heap out-of-bounds in `deserialize_tensor()`
+  through build b13638, no fixed version listed 2026-12-23. Flags
+  non-loopback binds and builds at/below b13638; never connects to
+  an RPC server. Advisory:
+  [advisories/CVE-2026-158483.md](advisories/CVE-2026-158483.md)
+
 Pure Python standard library. Output in English or Chinese (`--lang zh`),
 human-readable or `--json` for CI/agents.
 
@@ -81,6 +106,9 @@ local-ai-audit scan --probe --json       # confirm unauthenticated access
 local-ai-audit scan --comfyui-dir ~/ComfyUI   # Easy-Use CVE-2026-155917 check
 local-ai-audit scan --envkit-dir ./project --envkit-version 1.0.12  # EnvKit CVE-2026-156561
 local-ai-audit scan --mcp-memory-dir ./project   # mcp-memory-service CVE batch, safe line 13.6.0
+local-ai-audit scan --mcp-shell-dir ./project    # mcp-shell-server CVE-2026-85735, fixed 1.1.2
+local-ai-audit scan --fastmcp-dir ./project      # FastMCP 2026-12-22 advisories, fixed 3.4.17/4.2.11
+local-ai-audit scan --ggml-rpc-build b13638      # llama.cpp ggml-rpc CVE-2026-158483, through b13638
 ```
 
 Example:

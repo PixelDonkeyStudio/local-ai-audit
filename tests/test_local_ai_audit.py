@@ -27,6 +27,12 @@ from local_ai_audit.audit import (  # noqa: E402
     scan_envkit_project,
     scan_mcp_memory_project,
     scan_mcp_memory_text,
+    scan_fastmcp_project,
+    scan_fastmcp_text,
+    scan_ggml_rpc_project,
+    scan_ggml_rpc_text,
+    scan_mcp_shell_project,
+    scan_mcp_shell_text,
 )
 from local_ai_audit.cli import main  # noqa: E402
 
@@ -441,6 +447,167 @@ class TestMcpMemoryCveWave(unittest.TestCase):
             self.assertEqual(findings[0].rule,
                              "mcp-memory-service-config-not-found")
             self.assertEqual(findings[0].severity, "info")
+
+
+class TestMcpShellCve202685735(unittest.TestCase):
+    def test_old_pin_and_git_allowlist(self):
+        findings = scan_mcp_shell_text(
+            "mcp-shell-server==1.1.1\n"
+            'ALLOW_COMMANDS="ls,cat,git"\n'
+            "API_KEY=supersecretvalue123\n", "cfg")
+        rules = [(f.rule, f.severity) for f in findings]
+        self.assertIn(("mcp-shell-server-cve-2026-85735", "high"), rules)
+        self.assertIn(("mcp-shell-server-git-allowlisted", "medium"), rules)
+        self.assertNotIn("supersecretvalue123",
+                         " ".join(f.evidence for f in findings))
+
+    def test_patterns_matching_git_and_alias(self):
+        findings = scan_mcp_shell_text(
+            'ALLOW_PATTERNS="ls,g.*"\n'
+            "ALLOWED_COMMANDS=ls,cat\n", "cfg")
+        self.assertEqual([f.rule for f in findings],
+                         ["mcp-shell-server-git-allowlisted"])
+        self.assertEqual(scan_mcp_shell_text(
+            'ALLOW_PATTERNS="ls,cat"\nALLOW_COMMANDS=ls,cat\n', "cfg"), [])
+
+    def test_below_current_reminder_and_safe_clean(self):
+        findings = scan_mcp_shell_text(
+            "mcp-shell-server==1.1.14\n", "cfg")
+        self.assertEqual([(f.rule, f.severity) for f in findings],
+                         [("mcp-shell-server-old-version", "low")])
+        self.assertEqual(scan_mcp_shell_text(
+            "mcp-shell-server>=1.1.15\nALLOW_COMMANDS=ls,cat\n", "cfg"), [])
+
+    def test_cap_unpinned_lock_and_tilde(self):
+        for text in ("mcp-shell-server<1.1.2\n",
+                     "mcp-shell-server>=1.0,<1.1.2\n",
+                     "mcp-shell-server~=1.1.1\n",
+                     'name = "mcp-shell-server"\nversion = "1.1.1"\n'):
+            findings = scan_mcp_shell_text(text, "cfg")
+            self.assertEqual(findings[0].rule,
+                             "mcp-shell-server-cve-2026-85735", text)
+        self.assertEqual(scan_mcp_shell_text(
+            "mcp-shell-server~=1.1\n", "cfg"), [])
+        findings = scan_mcp_shell_text(
+            '"args": ["mcp-shell-server"]\n', "mcp.json")
+        self.assertEqual(findings[0].rule,
+                         "mcp-shell-server-version-unknown")
+
+    def test_project_folder_version_flag_and_cli(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "requirements.txt").write_text(
+                "mcp-shell-server==1.1.0\n")
+            (root / "claude_desktop_config.json").write_text(
+                '{"env": {"ALLOW_COMMANDS": "ls,git"}}\n')
+            findings = scan_mcp_shell_project(root)
+            rules = [f.rule for f in findings]
+            self.assertIn("mcp-shell-server-cve-2026-85735", rules)
+            self.assertIn("mcp-shell-server-git-allowlisted", rules)
+            self.assertEqual(scan_mcp_shell_project(
+                "", version="1.1.15"), [])
+            self.assertEqual(scan_mcp_shell_project(
+                "", version="banana")[0].severity, "low")
+            result = run_audit(listeners=[], env={},
+                               mcp_shell_dirs=[str(root)])
+            self.assertEqual(result.verdict, "EXPOSED")
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                code = main(["scan", "--no-sockets", "--no-env",
+                             "--mcp-shell-dir", str(root),
+                             "--lang", "zh"])
+            self.assertEqual(code, 2)
+            self.assertIn("CVE-2026-85735", buf.getvalue())
+
+    def test_docker_tag_and_hostile_pattern(self):
+        findings = scan_mcp_shell_text(
+            "image: ghcr.io/example/mcp-shell-server:1.1.1\n", "compose")
+        self.assertEqual(findings[0].rule,
+                         "mcp-shell-server-cve-2026-85735")
+        self.assertEqual(scan_mcp_shell_text(
+            'ALLOW_PATTERNS="' + "(a+)+" * 30 + '"\n', "cfg"), [])
+
+    def test_missing_folder_info(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            findings = scan_mcp_shell_project(tmp)
+            self.assertEqual(findings[0].rule,
+                             "mcp-shell-server-config-not-found")
+            self.assertEqual(findings[0].severity, "info")
+
+
+class FastMcpTests(unittest.TestCase):
+    def test_2x_flagged_no_patch(self):
+        f = scan_fastmcp_text("fastmcp==2.14.0\n", "req")
+        self.assertEqual(f[0].severity, "high")
+        self.assertIn("GHSA-c2xp-w798-5c6j", f[0].message_en)
+
+    def test_below_floors_and_safe(self):
+        self.assertTrue(scan_fastmcp_text("fastmcp==3.4.16\n", "r"))
+        self.assertTrue(scan_fastmcp_text("fastmcp-slim==4.2.10\n", "r"))
+        self.assertTrue(scan_fastmcp_text("fastmcp-tasks==4.0.0a1\n", "r"))
+        self.assertEqual(scan_fastmcp_text("fastmcp==3.4.17\n", "r"), [])
+        self.assertEqual(scan_fastmcp_text("fastmcp==4.2.11\n", "r"), [])
+        self.assertEqual(scan_fastmcp_text("fastmcp-tasks>=4.2.11\n", "r"), [])
+
+    def test_cap_and_lock_and_unknown(self):
+        self.assertTrue(scan_fastmcp_text("fastmcp>=3.0,<3.4.17\n", "r"))
+        lock = 'name = "fastmcp-slim"\nversion = "3.4.0"\n'
+        self.assertTrue(scan_fastmcp_text(lock, "uv.lock"))
+        f = scan_fastmcp_text('"fastmcp",\n', "cfg")
+        self.assertEqual(f[0].rule, "fastmcp-version-unknown")
+
+    def test_version_arg_and_cli(self):
+        self.assertTrue(scan_fastmcp_project("", version="2.10.0"))
+        self.assertEqual(scan_fastmcp_project("", version="4.2.11"), [])
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            code = main(["scan", "--no-sockets", "--no-env",
+                         "--fastmcp-version", "3.4.16", "--lang", "zh"])
+        self.assertEqual(code, 2)
+        self.assertIn("GHSA-c2xp-w798-5c6j", buf.getvalue())
+
+
+class GgmlRpcTests(unittest.TestCase):
+    def test_build_flag(self):
+        self.assertTrue(scan_ggml_rpc_project("", build="b13638"))
+        self.assertEqual(scan_ggml_rpc_project("", build="b14000"), [])
+        self.assertEqual(
+            scan_ggml_rpc_project("", build="banana")[0].severity, "low")
+
+    def test_bind_and_present(self):
+        f = scan_ggml_rpc_text(
+            "ggml-rpc-server -H 0.0.0.0 -p 50052\n", "run.sh")
+        self.assertEqual(f[0].rule, "ggml-rpc-exposed-bind")
+        f = scan_ggml_rpc_text("rpc-server --host 127.0.0.1:50052\n", "r")
+        self.assertEqual(f[0].rule, "ggml-rpc-present")
+        f = scan_ggml_rpc_text("llama b13000 ggml-rpc-server\n", "r")
+        self.assertEqual(f[0].rule, "ggml-rpc-cve-2026-158483")
+
+    def test_listener_port_known(self):
+        f = evaluate_listeners([Listener("0.0.0.0", 50052)])
+        self.assertEqual(f[0].service, "llama.cpp ggml-rpc-server")
+        self.assertEqual(
+            evaluate_listeners([Listener("127.0.0.1", 50052)]), [])
+
+    def test_review_regressions(self):
+        # <=fix allows the fix: no flag; <fix caps below it: flag
+        self.assertEqual(scan_fastmcp_text("fastmcp<=3.4.17\n", "r"), [])
+        self.assertTrue(scan_fastmcp_text("fastmcp<3.4.17\n", "r"))
+        self.assertTrue(scan_fastmcp_text(
+            "fastmcp>=3.0,!=3.4.10,<3.4.17\n", "r"))
+        self.assertTrue(scan_fastmcp_text(
+            '{name = "fastmcp", version = "2.10.0"}\n', "lock"))
+        self.assertEqual(scan_ggml_rpc_text("grpc-server 0.0.0.0:50051\n", "r"), [])
+        f = scan_ggml_rpc_text("ggml-rpc-server build 13000\n", "r")
+        self.assertEqual(f[0].rule, "ggml-rpc-cve-2026-158483")
+
+    def test_cli(self):
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            code = main(["scan", "--no-sockets", "--no-env",
+                         "--ggml-rpc-build", "b13638"])
+        self.assertEqual(code, 2)
+        self.assertIn("CVE-2026-158483", buf.getvalue())
 
 
 if __name__ == "__main__":
