@@ -82,6 +82,24 @@ It checks, without changing anything:
   an RPC server. Advisory:
   [advisories/CVE-2026-158483.md](advisories/CVE-2026-158483.md)
 
+- **Open WebUI CVE-2026-154786 + CVE-2026-154691**
+  (`--open-webui-dir`, repeatable, plus `--open-webui-version`) —
+  your local chat UI is wired to a terminal: on >=0.13.0 <0.13.5
+  with Tool Servers on and a configured terminal-server
+  connection, a page previewed in the Browser tab escapes the
+  preview path and runs commands on the terminal host with the
+  connection key (CVSS v3.1 9.6; fixed 0.13.5; a default install
+  with no terminal connection is not affected), and on >=0.6.16
+  <0.12.4 a crafted chat link runs script in a signed-in session
+  and can read the session token (CVSS v3.1 8.1; fixed 0.12.4).
+  Each CVE is judged against its own range — 0.12.4–0.12.x is in
+  neither. Flags version pins (compose image tag, pip pin,
+  dist-info), explicit `ENABLE_TOOL_SERVERS` state, and
+  terminal/tool-server connection config presence (values never
+  printed). Advisory:
+  [advisories/CVE-2026-154786.md](advisories/CVE-2026-154786.md)
+
+
 Pure Python standard library. Output in English or Chinese (`--lang zh`),
 human-readable or `--json` for CI/agents.
 
@@ -109,6 +127,7 @@ local-ai-audit scan --mcp-memory-dir ./project   # mcp-memory-service CVE batch,
 local-ai-audit scan --mcp-shell-dir ./project    # mcp-shell-server CVE-2026-85735, fixed 1.1.2
 local-ai-audit scan --fastmcp-dir ./project      # FastMCP 2026-12-22 advisories, fixed 3.4.17/4.2.11
 local-ai-audit scan --ggml-rpc-build b13638      # llama.cpp ggml-rpc CVE-2026-158483, through b13638
+local-ai-audit scan --open-webui-dir ./project   # Open WebUI CVE-2026-154786/154691, fixed 0.13.5/0.12.4
 ```
 
 Example:

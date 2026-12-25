@@ -113,6 +113,24 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--ggml-rpc-build", default=None, metavar="BUILD",
                        help="your llama.cpp build, e.g. b13638; builds "
                             "at/below b13638 are flagged")
+        p.add_argument("--open-webui-dir", action="append", default=[],
+                       metavar="PATH",
+                       help="folder (or compose/.env/requirements/"
+                            "pyproject/dist-info METADATA file) to "
+                            "check read-only for Open WebUI "
+                            "CVE-2026-154786 (>=0.13.0 <0.13.5, "
+                            "terminal-connection preview escape) and "
+                            "CVE-2026-154691 (>=0.6.16 <0.12.4, "
+                            "chat-link session-token XSS): version "
+                            "pins, ENABLE_TOOL_SERVERS state, and "
+                            "terminal/tool-server connection config "
+                            "presence (values never printed) "
+                            "(repeatable)")
+        p.add_argument("--open-webui-version", default=None,
+                       metavar="VERSION",
+                       help="your installed Open WebUI version, e.g. "
+                            "0.13.4; >=0.6.16 <0.12.4 and >=0.13.0 "
+                            "<0.13.5 are flagged for the two CVEs")
         p.add_argument("--all-ports", action="store_true",
                        help="also report exposed ports that are not known "
                             "local-AI services")
@@ -142,6 +160,8 @@ def main(argv: list[str] | None = None) -> int:
         fastmcp_version=args.fastmcp_version,
         ggml_rpc_dirs=args.ggml_rpc_dir,
         ggml_rpc_build=args.ggml_rpc_build,
+        open_webui_dirs=args.open_webui_dir,
+        open_webui_version=args.open_webui_version,
         all_ports=args.all_ports,
         probe=args.probe,
         check_env=not args.no_env,

@@ -1654,6 +1654,484 @@ def scan_ggml_rpc_project(path, build=None):
     return findings
 
 
+# Open WebUI CVE-2026-154786 + CVE-2026-154691 check (read-only)
+# --------------------------------------------------------------------------
+# CVE-2026-154786 (GHSA-p369-m483-pcw7, CVSS v3.1 9.6, CWE-22):
+# Open WebUI >=0.13.0 <0.13.5, only when Tool Servers are enabled
+# (ENABLE_TOOL_SERVERS defaults true when plugins are enabled) AND
+# an administrator configured a terminal-server connection the user
+# can access. A page previewed in the Browser tab escapes the
+# preview path (parent segments cancel the fixed prefix) and calls
+# non-admin terminal APIs with the connection key: file read/write/
+# delete and command execution as the terminal service account.
+# The preview token has no expiry; it survives preview closure,
+# sign-out and restart until connection access is revoked. A
+# default install has no terminal connection and is not affected.
+# Fixed in 0.13.5 (released 2026-11-25; advisory 2026-12-17).
+# CVE-2026-154691 (GHSA-67rj-44q7-wxp2, CVSS v3.1 8.1, CWE-79):
+# Open WebUI >=0.6.16 <0.12.4; the chat Input Variables form assigns
+# arbitrary prompt-variable properties to form inputs, so a crafted
+# chat link / shared prompt runs script in a signed-in user's
+# session and can read the session token (an admin token means full
+# instance control). Fixed in 0.12.4. Note the ranges do not touch:
+# 0.12.4-0.12.x is in neither range, and >=0.13.5 is fixed for
+# both -- a naive "below latest" check would misjudge both ends.
+# This is a pinned-version check, not a zero-day: no CISA KEV
+# listing and no confirmed in-the-wild exploitation in the sources
+# checked 2026-12-24. Other December 2026 Open WebUI advisories
+# were fixed in 0.14.1, so prefer the latest supported release
+# over stopping at 0.13.5. This check reads only files you point
+# at: version pins (compose image tag, pip pin, dist-info
+# METADATA), whether ENABLE_TOOL_SERVERS is explicitly set, and
+# whether terminal/tool-server connection config keys are present
+# (presence and file:line only -- key/token/URL values are never
+# read into the report). It cannot see connections configured in
+# the Open WebUI database/UI.
+
+_OPEN_WEBUI_FILES = (
+    "docker-compose.yml", "docker-compose.yaml", "compose.yml",
+    "compose.yaml", ".env", "requirements.txt", "pyproject.toml",
+    "Pipfile", "package.json", "METADATA",
+)
+_OWUI_IMAGE = re.compile(
+    r"(?<![\w.-])(?:ghcr\.io/)?open-?webui/open-?webui"
+    r"(?::v?(\d+\.\d+\.\d+)|:(latest|main|dev|stable)\b)?"
+    r"(?=[\s\"'@]|$)", re.IGNORECASE)
+_OWUI_PIN = re.compile(
+    r"(?<![\w-])open[-_]webui(?![\w-])\s*(?:===|==|~=|@)\s*"
+    r"[\"']?v?(\d+\.\d+\.\d+)", re.IGNORECASE)
+_OWUI_KV = re.compile(
+    r"(?<![\w-])open-webui[\"']?\s*[:=]\s*[\"'][\^~>=< ]*v?"
+    r"(\d+\.\d+\.\d+)", re.IGNORECASE)
+_OWUI_BARE = re.compile(
+    r"^\s*open[-_]webui(?:\[[^\]]*\])?\s*(?:#.*)?$", re.IGNORECASE)
+_OWUI_DISTINFO = re.compile(
+    r"open[-_]webui[-_](\d+\.\d+\.\d+)\.dist-info", re.IGNORECASE)
+_OWUI_TOOL_SERVERS = re.compile(
+    r"\bENABLE_TOOL_SERVERS\b[\"']?\s*[:=]\s*[\"']?"
+    r"(true|false|1|0|yes|no)\b", re.IGNORECASE)
+_OWUI_TERMINAL_KEYS = re.compile(
+    r"\b(?:TERMINAL_SERVER_CONNECTIONS|TOOL_SERVER_CONNECTIONS|"
+    r"terminal_server_connections|tool_server_connections|"
+    r"terminalServers|terminal_servers)\b"
+    r"|\b(?:TERMINAL|OPEN_TERMINAL)_[A-Z0-9_]*"
+    r"(?:URL|KEY|TOKEN|CONNECTION)[A-Z0-9_]*\b")
+_OWUI_OPEN_TERMINAL = re.compile(
+    r"(?<![\w-])open-terminal(?![\w-])", re.IGNORECASE)
+
+
+def _owui_cve_154691(v: tuple[int, int, int]) -> bool:
+    return (0, 6, 16) <= v < (0, 12, 4)
+
+
+def _owui_cve_154786(v: tuple[int, int, int]) -> bool:
+    return (0, 13, 0) <= v < (0, 13, 5)
+
+
+def _owui_signals(text, source):
+    """Version pins + config presence from one file's text.
+
+    Values of connection keys/tokens/URLs are never captured --
+    only that a key is present, and where.
+    """
+    versions, unpinned = [], []
+    tool_servers = None        # True / False / None (not set in file)
+    tool_servers_evidence = ""
+    terminal_locations = []
+    lines = text.splitlines()
+    # pip metadata / `pip show` output: Name + Version header pair.
+    if re.search(r"^Name:\s*open[-_]webui\s*$", text,
+                 re.IGNORECASE | re.MULTILINE):
+        m = re.search(r"^Version:\s*v?(\d+\.\d+\.\d+)", text,
+                      re.IGNORECASE | re.MULTILINE)
+        if m:
+            versions.append((m.group(1),
+                             f"{source}: open-webui {m.group(1)} "
+                             "(pip metadata)"))
+    for lineno, line in enumerate(lines, 1):
+        stripped = line.strip()
+        if not stripped or stripped.startswith(("#", "//", ";")):
+            continue
+        for m in _OWUI_IMAGE.finditer(line):
+            if m.group(1):
+                versions.append((m.group(1),
+                                 f"{source}:{lineno}: open-webui "
+                                 f"{m.group(1)} (image tag)"))
+            else:
+                unpinned.append(f"{source}:{lineno}: open-webui "
+                                "image (unpinned tag)")
+        for pattern in (_OWUI_PIN, _OWUI_KV):
+            for m in pattern.finditer(line):
+                versions.append((m.group(1),
+                                 f"{source}:{lineno}: open-webui "
+                                 f"{m.group(1)}"))
+        if _OWUI_BARE.match(line):
+            unpinned.append(f"{source}:{lineno}: open-webui "
+                            "(unpinned requirement)")
+        m = _OWUI_TOOL_SERVERS.search(line)
+        if m:
+            tool_servers = m.group(1).lower() in ("true", "1", "yes")
+            tool_servers_evidence = (
+                f"{source}:{lineno}: ENABLE_TOOL_SERVERS is set to "
+                f"{'true' if tool_servers else 'false'}")
+        if _OWUI_TERMINAL_KEYS.search(line) or \
+                _OWUI_OPEN_TERMINAL.search(line):
+            terminal_locations.append(f"{source}:{lineno}")
+    return {
+        "versions": versions, "unpinned": unpinned,
+        "tool_servers": tool_servers,
+        "tool_servers_evidence": tool_servers_evidence,
+        "terminal_locations": terminal_locations,
+    }
+
+
+def _owui_findings(signals_list, explicit_version=None):
+    versions, unpinned = [], []
+    tool_servers, tool_servers_evidence = None, ""
+    terminal_locations = []
+    if explicit_version:
+        versions.append((explicit_version,
+                         f"--open-webui-version {explicit_version}"))
+    for s in signals_list:
+        versions += s["versions"]
+        unpinned += s["unpinned"]
+        if s["tool_servers"] is not None:
+            tool_servers = s["tool_servers"]
+            tool_servers_evidence = s["tool_servers_evidence"]
+        terminal_locations += s["terminal_locations"]
+    terminal_present = bool(terminal_locations)
+    findings, seen_versions = [], set()
+    for version, evidence in versions:
+        if version in seen_versions:
+            continue
+        seen_versions.add(version)
+        v = _parse_version(version)
+        if v is None:
+            continue
+        if _owui_cve_154691(v):
+            findings.append(Finding(
+                rule="open-webui-cve-2026-154691", severity="high",
+                category="version", service="Open WebUI",
+                evidence=evidence,
+                message_en=(
+                    f"Open WebUI {version} is in the affected range "
+                    "for CVE-2026-154691 (GHSA-67rj-44q7-wxp2, CVSS "
+                    "v3.1 8.1): >=0.6.16 <0.12.4. The chat Input "
+                    "Variables form assigns arbitrary prompt-variable "
+                    "properties to form inputs, so a crafted chat "
+                    "link or shared prompt runs script in a signed-in "
+                    "user's session and can read the session token; "
+                    "an admin token means full instance control. No "
+                    "attacker account is needed for the link vector, "
+                    "but a signed-in victim must open it."),
+                message_zh=(
+                    f"Open WebUI {version} 落在 CVE-2026-154691"
+                    "（GHSA-67rj-44q7-wxp2，CVSS v3.1 8.1）的受影响"
+                    "范围内：>=0.6.16 <0.12.4。聊天 Input Variables "
+                    "表单会把任意 prompt 变量属性赋给表单控件，特制"
+                    "聊天链接或共享 prompt 能在已登录用户会话里执行"
+                    "脚本并读走 session token；管理员 token 等于整个"
+                    "实例被接管。链接向量不需要攻击者账号，但需要"
+                    "已登录的受害者点开。"),
+                fix_en=(
+                    "Upgrade Open WebUI to 0.12.4 or later -- "
+                    "preferably the latest supported release, since "
+                    "other December 2026 advisories were fixed in "
+                    "0.14.1. Until upgraded, warn users not to open "
+                    "untrusted chat links or shared prompts while "
+                    "signed in; if someone did, invalidate their "
+                    "sessions (sign out everywhere / rotate the "
+                    "secret key) and review admin activity."),
+                fix_zh=(
+                    "把 Open WebUI 升级到 0.12.4 或更高——最好直接"
+                    "升到最新受支持版，2026 年 12 月的其他公告在 "
+                    "0.14.1 才修完。升级前提醒用户不要在登录状态下"
+                    "打开不可信的聊天链接或共享 prompt；若有人点过，"
+                    "失效其会话（全设备登出/轮换 secret key）并复查"
+                    "管理员活动。")))
+        if _owui_cve_154786(v):
+            if tool_servers is False:
+                severity = "low"
+                condition_en = (
+                    "ENABLE_TOOL_SERVERS=false is set in the files "
+                    "checked, which blocks the escape while it stays "
+                    "off; the version itself is still affected.")
+                condition_zh = (
+                    "所查文件里设了 ENABLE_TOOL_SERVERS=false，"
+                    "关着期间能挡住这次逃逸；但版本本身仍受影响。")
+            elif terminal_present:
+                severity = "critical"
+                condition_en = (
+                    "Terminal/tool-server connection config is "
+                    "present in the files checked (presence only; "
+                    "values were not read), so the preconditions "
+                    "look met: if a user with access to that "
+                    "connection previews attacker-controlled content "
+                    "in the Browser tab, the page can reach the "
+                    "terminal API with the connection key.")
+                condition_zh = (
+                    "所查文件里存在终端/tool-server 连接配置"
+                    "（只报存在，值没有读），前提看起来齐了：只要"
+                    "有该连接访问权的用户在 Browser 标签页预览攻击者"
+                    "控制的页面，页面就能用连接密钥调终端 API。")
+            else:
+                severity = "high"
+                condition_en = (
+                    "This needs Tool Servers enabled (the default "
+                    "when plugins are enabled) AND an "
+                    "administrator-configured terminal-server "
+                    "connection the user can access; a default "
+                    "install has no such connection and is not "
+                    "affected. This check cannot see connections "
+                    "configured in the Open WebUI UI/database -- "
+                    "verify in Settings before ruling it out.")
+                condition_zh = (
+                    "触发需要 Tool Servers 开启（插件开启时默认开）"
+                    "且管理员配了用户能访问的终端服务器连接；默认"
+                    "安装没有这种连接，不受影响。本检查看不到在 "
+                    "Open WebUI 界面/数据库里配的连接——排除前先去"
+                    "设置里核对。")
+            findings.append(Finding(
+                rule="open-webui-cve-2026-154786", severity=severity,
+                category="version", service="Open WebUI",
+                evidence=evidence,
+                message_en=(
+                    f"Open WebUI {version} is in the affected range "
+                    "for CVE-2026-154786 (GHSA-p369-m483-pcw7, CVSS "
+                    "v3.1 9.6): >=0.13.0 <0.13.5. Your local chat UI "
+                    "is wired to a terminal: a page previewed in the "
+                    "Browser tab escapes the preview path and calls "
+                    "non-admin terminal APIs with the connection "
+                    "key -- file read/write/delete and command "
+                    "execution as the terminal service account. The "
+                    "preview token has no expiry and survives "
+                    "preview closure, sign-out and restart until "
+                    "connection access is revoked. " + condition_en),
+                message_zh=(
+                    f"Open WebUI {version} 落在 CVE-2026-154786"
+                    "（GHSA-p369-m483-pcw7，CVSS v3.1 9.6）的受影响"
+                    "范围内：>=0.13.0 <0.13.5。本地聊天界面连着"
+                    "终端：Browser 标签页里预览的页面能逃出预览路径、"
+                    "用连接密钥调用非管理员终端 API，以终端服务账号"
+                    "读写删文件、执行命令。预览 token 无过期，关预览、"
+                    "登出、重启都不失效，直到连接访问权被收回。"
+                    + condition_zh),
+                fix_en=(
+                    "Upgrade Open WebUI to 0.13.5 or later -- "
+                    "preferably the latest supported release, since "
+                    "other December 2026 advisories were fixed in "
+                    "0.14.1. For containers, pull the new image and "
+                    "recreate the container; restarting keeps the "
+                    "old code. If you cannot upgrade now, set "
+                    "ENABLE_TOOL_SERVERS=false (recreate the "
+                    "container so it takes effect) or remove the "
+                    "terminal-server connection. If untrusted "
+                    "content was previewed on an affected version, "
+                    "remove the connection or the user's access so "
+                    "issued preview tokens stop working, review the "
+                    "terminal host, and rotate the connection key "
+                    "if it may have been read."),
+                fix_zh=(
+                    "把 Open WebUI 升级到 0.13.5 或更高——最好直接"
+                    "升到最新受支持版，2026 年 12 月的其他公告在 "
+                    "0.14.1 才修完。容器部署要拉新镜像重建容器，"
+                    "只重启还是旧代码。暂时升不了就设 "
+                    "ENABLE_TOOL_SERVERS=false（重建容器才生效）"
+                    "或移除终端服务器连接。若受影响版本上预览过"
+                    "不可信内容，移除连接或收回用户访问权让已发的"
+                    "预览 token 失效，复查终端主机；连接密钥可能"
+                    "被读过就轮换。")))
+    if not seen_versions and unpinned:
+        findings.append(Finding(
+            rule="open-webui-version-unknown", severity="low",
+            category="version", service="Open WebUI",
+            evidence=unpinned[0] + " (version unknown)",
+            message_en=(
+                "Open WebUI is referenced without a pinned version, "
+                "so the installed version is unknown; "
+                "CVE-2026-154691 affects >=0.6.16 <0.12.4 and "
+                "CVE-2026-154786 affects >=0.13.0 <0.13.5 (with a "
+                "configured terminal connection)."),
+            message_zh=(
+                "Open WebUI 引用没有固定版本，实际版本未知；"
+                "CVE-2026-154691 影响 >=0.6.16 <0.12.4，"
+                "CVE-2026-154786 影响 >=0.13.0 <0.13.5（且配了"
+                "终端连接）。"),
+            fix_en=(
+                "Check the running version (`pip show open-webui`, "
+                "or the container image tag) and pin to the latest "
+                "supported release instead of a floating tag."),
+            fix_zh=(
+                "查实际运行版本（`pip show open-webui` 或容器镜像"
+                "tag），并固定到最新受支持版，不要用浮动 tag。")))
+    if terminal_present:
+        findings.append(Finding(
+            rule="open-webui-terminal-connection-present",
+            severity="info", category="config", service="Open WebUI",
+            evidence=(", ".join(terminal_locations[:3])
+                      + ": terminal/tool-server connection config "
+                        "present (values not read)"),
+            message_en=(
+                "Terminal/tool-server connection configuration is "
+                "present in the files checked (presence and "
+                "location only; keys, tokens and URLs were not "
+                "read into this report). This is one precondition "
+                "of CVE-2026-154786 on Open WebUI >=0.13.0 "
+                "<0.13.5. Presence alone is not exposure -- on a "
+                "fixed version it is just a feature."),
+            message_zh=(
+                "所查文件里存在终端/tool-server 连接配置（只报"
+                "存在与位置，密钥、token、URL 都没有读进报告）。"
+                "这是 Open WebUI >=0.13.0 <0.13.5 上 "
+                "CVE-2026-154786 的前提之一。仅存在不等于暴露"
+                "——修复版上它只是个功能。"),
+            fix_en=(
+                "Keep it if you use it and you are on 0.13.5 or "
+                "later (latest supported preferred). On "
+                "0.13.0-0.13.4, upgrade first, or remove the "
+                "connection / set ENABLE_TOOL_SERVERS=false until "
+                "you can."),
+            fix_zh=(
+                "在 0.13.5 或更高（最好最新受支持版）且用得上就"
+                "保留。在 0.13.0–0.13.4 上先升级，或先移除连接/"
+                "设 ENABLE_TOOL_SERVERS=false。")))
+    if tool_servers is not None:
+        findings.append(Finding(
+            rule=("open-webui-tool-servers-enabled" if tool_servers
+                  else "open-webui-tool-servers-disabled"),
+            severity="info", category="config", service="Open WebUI",
+            evidence=tool_servers_evidence,
+            message_en=(
+                "ENABLE_TOOL_SERVERS is explicitly "
+                + ("enabled" if tool_servers else "disabled")
+                + " in the files checked. "
+                + ("Tool Servers being on is one precondition of "
+                   "CVE-2026-154786 on 0.13.0-0.13.4; it also "
+                   "defaults on when plugins are enabled, so "
+                   "absence of this setting would not rule it out."
+                   if tool_servers else
+                   "With Tool Servers off, the CVE-2026-154786 "
+                   "preview escape is blocked; this also disables "
+                   "the other tool-server features, so upgrading "
+                   "is the complete remedy.")),
+            message_zh=(
+                "所查文件里 ENABLE_TOOL_SERVERS 明确设为 "
+                + ("开启" if tool_servers else "关闭") + "。"
+                + ("Tool Servers 开启是 0.13.0–0.13.4 上 "
+                   "CVE-2026-154786 的前提之一；插件开启时它默认"
+                   "就是开的，没写这个设置也不能排除。"
+                   if tool_servers else
+                   "Tool Servers 关着时 CVE-2026-154786 的预览"
+                   "逃逸被挡住；但其他 tool-server 功能也一起没了，"
+                   "升级才是完整修法。")),
+            fix_en=(
+                "Upgrade to 0.13.5 or later (latest supported "
+                "preferred); keep the switch off only as a "
+                "stopgap on affected versions."),
+            fix_zh=(
+                "升级到 0.13.5 或更高（最好最新受支持版）；关开关"
+                "只作受影响版本上的临时措施。")))
+    return findings
+
+
+def scan_open_webui_text(text, source):
+    return _owui_findings([_owui_signals(text, source)])
+
+
+def scan_open_webui_project(path, version=None):
+    base, findings = Path(path), []
+    if version and _parse_version(version) is None:
+        findings.append(Finding(
+            rule="open-webui-version-unknown", severity="low",
+            category="version", service="Open WebUI",
+            evidence=f"--open-webui-version {version} (unknown)",
+            message_en=(
+                f"Could not parse Open WebUI version '{version}', "
+                "so affected status is unknown; CVE-2026-154691 "
+                "affects >=0.6.16 <0.12.4 and CVE-2026-154786 "
+                "affects >=0.13.0 <0.13.5 (with a configured "
+                "terminal connection)."),
+            message_zh=(
+                f"读不懂 Open WebUI 版本 '{version}'，是否受影响"
+                "未知；CVE-2026-154691 影响 >=0.6.16 <0.12.4，"
+                "CVE-2026-154786 影响 >=0.13.0 <0.13.5（且配了"
+                "终端连接）。"),
+            fix_en="Check `pip show open-webui`, then re-run.",
+            fix_zh="看 `pip show open-webui`，再带版本号重跑。"))
+        version = None
+    targets = []
+    if base.is_file():
+        targets = [base]
+    elif base.is_dir():
+        targets = [base / n for n in _OPEN_WEBUI_FILES]
+        targets += sorted(base.glob("*.dist-info/METADATA"))
+        targets += sorted(base.glob("open_webui-*.dist-info/METADATA"))
+    signals, seen_any = [], False
+    # A dist-info folder passed directly carries its version in
+    # the folder name even if METADATA is absent.
+    m = _OWUI_DISTINFO.search(str(base))
+    if m and not version:
+        version = m.group(1)
+    for fp in dict.fromkeys(targets):
+        if fp.is_file():
+            seen_any = True
+            dm = _OWUI_DISTINFO.search(str(fp))
+            text = fp.read_text(errors="replace")
+            sig = _owui_signals(text, str(fp))
+            if dm and not sig["versions"]:
+                sig["versions"].append(
+                    (dm.group(1),
+                     f"{fp}: open-webui {dm.group(1)} "
+                     "(dist-info folder)"))
+            signals.append(sig)
+    findings += _owui_findings(signals, explicit_version=version)
+    if not seen_any and not version and not findings:
+        findings.append(Finding(
+            rule="open-webui-config-not-found", severity="info",
+            category="config", service="Open WebUI",
+            evidence=str(base),
+            message_en=(
+                f"No compose/.env/requirements/pyproject/METADATA "
+                f"file in {base} — nothing to check, and no Open "
+                "WebUI assumed. Pass --open-webui-version to check "
+                "a version."),
+            message_zh=(
+                f"{base} 里没找到 compose/.env/requirements/"
+                "pyproject/METADATA 文件——无可查，也不假设装了 "
+                "Open WebUI。查版本请加 --open-webui-version。")))
+    elif seen_any and not version and not any(
+            s["versions"] or s["unpinned"] for s in signals) \
+            and not any(f.category == "version" for f in findings):
+        findings.append(Finding(
+            rule="open-webui-version-unknown", severity="low",
+            category="version", service="Open WebUI",
+            evidence=f"{base}: no Open WebUI version pin found "
+                     "(version unknown)",
+            message_en=(
+                "No Open WebUI version pin was found in the files "
+                "checked, so the installed version is unknown; "
+                "CVE-2026-154691 affects >=0.6.16 <0.12.4 and "
+                "CVE-2026-154786 affects >=0.13.0 <0.13.5 (with a "
+                "configured terminal connection). Connections "
+                "configured in the UI/database are not visible to "
+                "this check."),
+            message_zh=(
+                "所查文件里没找到 Open WebUI 版本钉，实际版本"
+                "未知；CVE-2026-154691 影响 >=0.6.16 <0.12.4，"
+                "CVE-2026-154786 影响 >=0.13.0 <0.13.5（且配了"
+                "终端连接）。界面/数据库里配的连接本检查看不到。"),
+            fix_en=(
+                "Check the running version (`pip show open-webui`, "
+                "or the container image tag) and re-run with "
+                "--open-webui-version."),
+            fix_zh=(
+                "查实际运行版本（`pip show open-webui` 或容器镜像"
+                "tag），带 --open-webui-version 重跑。")))
+    return findings
+
+
+# --------------------------------------------------------------------------
+
 # --------------------------------------------------------------------------
 # Optional loopback probe (off by default)
 # --------------------------------------------------------------------------
@@ -1711,6 +2189,8 @@ def run_audit(*, config_paths: list[str] | None = None,
               fastmcp_version: str | None = None,
               ggml_rpc_dirs: list[str] | None = None,
               ggml_rpc_build: str | None = None,
+              open_webui_dirs: list[str] | None = None,
+              open_webui_version: str | None = None,
               all_ports: bool = False, probe: bool = False,
               check_env: bool = True, check_sockets: bool = True,
               env: dict[str, str] | None = None,
@@ -1789,6 +2269,17 @@ def run_audit(*, config_paths: list[str] | None = None,
             reason = f"cannot read ggml-rpc project {path}: {exc.strerror or exc}"
     if ggml_rpc_build and not ggml_rpc_dirs:
         findings += scan_ggml_rpc_project("", build=ggml_rpc_build)
+
+    for path in open_webui_dirs or []:
+        try:
+            findings += scan_open_webui_project(
+                path, version=open_webui_version)
+        except OSError as exc:
+            incomplete = True
+            reason = f"cannot read Open WebUI project {path}: {exc.strerror or exc}"
+    if open_webui_version and not open_webui_dirs:
+        findings += scan_open_webui_project(
+            "", version=open_webui_version)
 
     if envkit_version and not envkit_dirs:
         findings += scan_envkit_project(".", version=envkit_version)[:1] \

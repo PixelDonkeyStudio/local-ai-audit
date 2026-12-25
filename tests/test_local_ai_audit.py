@@ -33,6 +33,8 @@ from local_ai_audit.audit import (  # noqa: E402
     scan_ggml_rpc_text,
     scan_mcp_shell_project,
     scan_mcp_shell_text,
+    scan_open_webui_project,
+    scan_open_webui_text,
 )
 from local_ai_audit.cli import main  # noqa: E402
 
@@ -612,3 +614,157 @@ class GgmlRpcTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+class OpenWebUiTests(unittest.TestCase):
+    def test_version_boundaries(self):
+        # CVE-2026-154691: >=0.6.16 <0.12.4 (fixed 0.12.4).
+        for v in ("0.6.16", "0.8.0", "0.12.3"):
+            f = scan_open_webui_project("", version=v)
+            self.assertEqual([x.rule for x in f],
+                             ["open-webui-cve-2026-154691"], v)
+            self.assertEqual(f[0].severity, "high")
+        # CVE-2026-154786: >=0.13.0 <0.13.5 (fixed 0.13.5); without
+        # terminal evidence it is conditional, hence high not
+        # critical, and the message must say a default install
+        # (no terminal connection) is not affected.
+        for v in ("0.13.0", "0.13.4"):
+            f = scan_open_webui_project("", version=v)
+            self.assertEqual([x.rule for x in f],
+                             ["open-webui-cve-2026-154786"], v)
+            self.assertEqual(f[0].severity, "high")
+            self.assertIn("default install has no such connection",
+                          f[0].message_en)
+        # Neither range: before 0.6.16, the 0.12.4-0.12.x gap, and
+        # fixed lines. A naive "below latest" check would flag
+        # 0.12.4; this one must not.
+        for v in ("0.6.15", "0.12.4", "0.12.9", "0.13.5", "0.14.3",
+                  "1.0.0"):
+            self.assertEqual(scan_open_webui_project("", version=v),
+                             [], v)
+        # Unreadable version is unknown, not guessed.
+        f = scan_open_webui_project("", version="banana")
+        self.assertEqual([x.rule for x in f],
+                         ["open-webui-version-unknown"])
+        self.assertIn("unknown", f[0].message_en)
+
+    def test_compose_and_pip_pins(self):
+        f = scan_open_webui_text(
+            "services:\n  open-webui:\n"
+            "    image: ghcr.io/open-webui/open-webui:v0.13.4\n",
+            "docker-compose.yml")
+        self.assertEqual([x.rule for x in f],
+                         ["open-webui-cve-2026-154786"])
+        self.assertIn("docker-compose.yml:3", f[0].evidence)
+        f = scan_open_webui_text("open-webui==0.12.3\n",
+                                 "requirements.txt")
+        self.assertEqual([x.rule for x in f],
+                         ["open-webui-cve-2026-154691"])
+        # pip metadata header pair.
+        f = scan_open_webui_text(
+            "Metadata-Version: 2.1\nName: open-webui\n"
+            "Version: 0.13.2\n", "METADATA")
+        self.assertEqual([x.rule for x in f],
+                         ["open-webui-cve-2026-154786"])
+        # Floating tags / bare requirement: unknown, not guessed.
+        for text in ("image: openwebui/open-webui:latest\n",
+                     "image: ghcr.io/open-webui/open-webui:main\n",
+                     "open-webui\n"):
+            f = scan_open_webui_text(text, "docker-compose.yml")
+            self.assertEqual([x.rule for x in f],
+                             ["open-webui-version-unknown"], text)
+        # Fixed pin and unrelated text stay clean.
+        self.assertEqual(scan_open_webui_text(
+            "image: ghcr.io/open-webui/open-webui:v0.14.3\n",
+            "docker-compose.yml"), [])
+        self.assertEqual(scan_open_webui_text(
+            "hello world\n", "notes.txt"), [])
+        # Commented-out pins are not pins.
+        self.assertEqual(scan_open_webui_text(
+            "# image: ghcr.io/open-webui/open-webui:v0.13.4\n",
+            "docker-compose.yml"), [])
+
+    def test_terminal_presence_escalates_and_never_leaks(self):
+        secret = "term-key-SECRET-4242"
+        text = (
+            "services:\n"
+            "  open-webui:\n"
+            "    image: ghcr.io/open-webui/open-webui:v0.13.4\n"
+            "    environment:\n"
+            "      - ENABLE_TOOL_SERVERS=true\n"
+            f"      - TERMINAL_SERVER_CONNECTIONS="
+            f"[{{\"url\": \"http://terminal.internal:8000\", "
+            f"\"key\": \"{secret}\"}}]\n")
+        f = scan_open_webui_text(text, "docker-compose.yml")
+        rules = [x.rule for x in f]
+        self.assertIn("open-webui-cve-2026-154786", rules)
+        cve = f[rules.index("open-webui-cve-2026-154786")]
+        self.assertEqual(cve.severity, "critical")
+        self.assertIn("open-webui-terminal-connection-present",
+                      rules)
+        self.assertIn("open-webui-tool-servers-enabled", rules)
+        blob = " ".join(x.evidence + x.message_en + x.message_zh
+                        + x.fix_en + x.fix_zh for x in f)
+        for leaked in (secret, "terminal.internal", ":8000"):
+            self.assertNotIn(leaked, blob)
+        self.assertIn("values not read", blob)
+
+    def test_tool_servers_disabled_mitigates(self):
+        text = ("image: ghcr.io/open-webui/open-webui:v0.13.4\n"
+                "environment:\n"
+                "  - ENABLE_TOOL_SERVERS=false\n"
+                "  - TERMINAL_SERVER_CONNECTIONS=[{\"url\": "
+                "\"http://t:8000\", \"key\": \"k\"}]\n")
+        f = scan_open_webui_text(text, "docker-compose.yml")
+        cve = [x for x in f
+               if x.rule == "open-webui-cve-2026-154786"][0]
+        self.assertEqual(cve.severity, "low")
+        self.assertIn("ENABLE_TOOL_SERVERS=false", cve.message_en)
+        self.assertIn("open-webui-tool-servers-disabled",
+                      [x.rule for x in f])
+
+    def test_project_cross_file_and_not_found_and_cli(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            (base / "docker-compose.yml").write_text(
+                "services:\n  open-webui:\n"
+                "    image: ghcr.io/open-webui/open-webui:v0.13.1\n"
+                "  open-terminal:\n"
+                "    image: ghcr.io/open-webui/open-terminal:latest\n")
+            (base / ".env").write_text(
+                "ENABLE_TOOL_SERVERS=true\n"
+                "OPEN_TERMINAL_API_KEY=do-not-print-me\n")
+            f = scan_open_webui_project(tmp)
+            cve = [x for x in f
+                   if x.rule == "open-webui-cve-2026-154786"]
+            self.assertEqual(len(cve), 1)
+            self.assertEqual(cve[0].severity, "critical")
+            blob = " ".join(x.evidence + x.message_en for x in f)
+            self.assertNotIn("do-not-print-me", blob)
+            result = run_audit(open_webui_dirs=[tmp], check_env=False,
+                               listeners=[])
+            self.assertEqual(result.verdict, "EXPOSED")
+        with tempfile.TemporaryDirectory() as tmp:
+            f = scan_open_webui_project(tmp)
+            self.assertEqual([x.rule for x in f],
+                             ["open-webui-config-not-found"])
+            self.assertEqual(f[0].severity, "info")
+            # Files present but no version pin: unknown, not clean.
+            Path(tmp, "docker-compose.yml").write_text(
+                "services:\n  other:\n    image: redis:7\n")
+            f = scan_open_webui_project(tmp)
+            self.assertEqual([x.rule for x in f],
+                             ["open-webui-version-unknown"])
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            code = main(["scan", "--no-sockets", "--no-env",
+                         "--open-webui-version", "0.13.4",
+                         "--lang", "zh"])
+        self.assertEqual(code, 2)
+        self.assertIn("CVE-2026-154786", buf.getvalue())
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            code = main(["scan", "--no-sockets", "--no-env",
+                         "--open-webui-version", "0.12.4"])
+        self.assertEqual(code, 0)
+
+

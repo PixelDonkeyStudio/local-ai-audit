@@ -76,6 +76,20 @@ LM Studio 这些服务大多**没有内置鉴权**——绑在 `127.0.0.1` 上�
   警告全文：
   [advisories/CVE-2026-158483.zh-CN.md](advisories/CVE-2026-158483.zh-CN.md)
 
+- **Open WebUI CVE-2026-154786 + CVE-2026-154691**
+  （`--open-webui-dir`，可重复，加 `--open-webui-version`）——
+  本地聊天界面连着终端：>=0.13.0 <0.13.5 且 Tool Servers 开启、
+  配了终端服务器连接时，Browser 标签页预览的页面能逃出预览路径、
+  用连接密钥在终端主机上跑命令（CVSS v3.1 9.6；0.13.5 修复；
+  默认安装没连终端不受影响）；>=0.6.16 <0.12.4 上特制聊天链接
+  能在已登录会话执行脚本并读走 session token（CVSS v3.1 8.1；
+  0.12.4 修复）。每条 CVE 按自己的区间判——0.12.4–0.12.x 两条
+  都不命中。标记版本钉（compose 镜像 tag、pip 钉、dist-info）、
+  `ENABLE_TOOL_SERVERS` 明确状态、终端/tool-server 连接配置
+  存在性（值绝不打印）。警告全文：
+  [advisories/CVE-2026-154786.zh-CN.md](advisories/CVE-2026-154786.zh-CN.md)
+
+
 纯 Python 标准库。输出支持英文/中文（`--lang zh`），人类可读或
 `--json` 给 CI/agent 用。
 
@@ -103,6 +117,7 @@ local-ai-audit scan --mcp-memory-dir ./project   # mcp-memory-service CVE 批次
 local-ai-audit scan --mcp-shell-dir ./project    # mcp-shell-server CVE-2026-85735，1.1.2 修复
 local-ai-audit scan --fastmcp-dir ./project      # FastMCP 2026-12-22 公告，3.4.17/4.2.11 修复
 local-ai-audit scan --ggml-rpc-build b13638      # llama.cpp ggml-rpc CVE-2026-158483，至 b13638
+local-ai-audit scan --open-webui-dir ./project   # Open WebUI CVE-2026-154786/154691，修复版 0.13.5/0.12.4
 ```
 
 示例：
