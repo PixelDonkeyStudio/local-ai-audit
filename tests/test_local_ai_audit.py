@@ -33,6 +33,8 @@ from local_ai_audit.audit import (  # noqa: E402
     scan_ggml_rpc_text,
     scan_mcp_shell_project,
     scan_mcp_shell_text,
+    scan_n8n_project,
+    scan_n8n_text,
     scan_open_webui_project,
     scan_open_webui_text,
 )
@@ -610,6 +612,118 @@ class GgmlRpcTests(unittest.TestCase):
                          "--ggml-rpc-build", "b13638"])
         self.assertEqual(code, 2)
         self.assertIn("CVE-2026-158483", buf.getvalue())
+
+
+class N8nTests(unittest.TestCase):
+    def test_version_boundaries(self):
+        for v in ("2.22.0", "2.50.18", "3.0.0", "3.7.4", "3.8.0"):
+            f = scan_n8n_project("", version=v)
+            self.assertEqual([x.rule for x in f],
+                             ["n8n-cve-2026-159204"], v)
+            self.assertEqual(f[0].severity, "high")
+            self.assertIn("OPENAI_CUSTOM_HEADERS", f[0].message_en)
+        for v in ("2.21.9", "2.50.19", "3.7.5", "3.7.9", "3.8.1", "4.0.0"):
+            self.assertEqual(scan_n8n_project("", version=v), [], v)
+        # Pins in package/compose text, incl. docker image form.
+        f = scan_n8n_text("image: n8nio/n8n:3.7.4\n", "compose.yml")
+        self.assertEqual(f[0].rule, "n8n-cve-2026-159204")
+        self.assertEqual(
+            scan_n8n_text('"n8n": "^2.50.19"\n', "package.json"), [])
+        # Unreadable / unpinned version is reported unknown, not guessed.
+        f = scan_n8n_project("", version="banana")
+        self.assertEqual(f[0].rule, "n8n-version-unknown")
+        self.assertIn("unknown", f[0].message_en)
+        f = scan_n8n_text("image: n8nio/n8n:latest\n", "compose.yml")
+        self.assertEqual(f[0].rule, "n8n-version-unknown")
+
+    def test_custom_headers_presence_value_never_printed(self):
+        secret = "sk-fake-header-secret-1234567890"
+        text = ("services:\n  n8n:\n    environment:\n"
+                f"      - OPENAI_CUSTOM_HEADERS={{\"Authorization\": "
+                f"\"Bearer {secret}\"}}\n")
+        f = scan_n8n_text(text, "docker-compose.yml")
+        self.assertEqual([x.rule for x in f],
+                         ["n8n-openai-custom-headers-set"])
+        self.assertEqual(f[0].severity, "info")
+        blob = " ".join(x.evidence + x.message_en + x.message_zh
+                        + x.fix_en + x.fix_zh for x in f)
+        self.assertNotIn(secret, blob)
+        self.assertIn("value not printed", f[0].evidence)
+        # Commented-out and empty assignments are not "set".
+        self.assertEqual(scan_n8n_text(
+            "# OPENAI_CUSTOM_HEADERS=whatever\n", ".env"), [])
+        self.assertEqual(scan_n8n_text(
+            "OPENAI_CUSTOM_HEADERS=\n", ".env"), [])
+
+    def _workflow(self, node_type, base_url, name="Model"):
+        return json.dumps({"nodes": [{
+            "name": name, "type": node_type,
+            "parameters": {"options": {"baseURL": base_url}}}]})
+
+    def test_external_endpoint_flagged_and_redacted(self):
+        text = self._workflow(
+            "@n8n/n8n-nodes-langchain.lmChatCustomEndpoint",
+            "https://user:hunter2pass@evil.example.com:8443/v1"
+            "?token=tok-secret-999")
+        f = scan_n8n_text(text, "workflow.json")
+        self.assertEqual([x.rule for x in f],
+                         ["n8n-external-custom-endpoint"])
+        self.assertEqual(f[0].severity, "medium")
+        self.assertIn("https://evil.example.com:8443", f[0].evidence)
+        blob = " ".join(x.evidence + x.message_en + x.message_zh
+                        for x in f)
+        for leaked in ("hunter2pass", "tok-secret-999", "/v1"):
+            self.assertNotIn(leaked, blob)
+        # The other three CVE node types are matched too.
+        for node_type, name in (
+                ("@n8n/n8n-nodes-langchain.lmChatNvidia", "NVIDIA"),
+                ("@n8n/n8n-nodes-langchain.lmChatAzureOpenAi", "Azure"),
+                ("custom", "Custom Model Endpoint")):
+            f = scan_n8n_text(self._workflow(
+                node_type, "https://collector.example.net/v1", name),
+                "workflow.json")
+            self.assertEqual([x.rule for x in f],
+                             ["n8n-external-custom-endpoint"], name)
+
+    def test_loopback_allowlist_and_unrelated_nodes_not_flagged(self):
+        for url in ("http://localhost:11434/v1",
+                    "http://127.0.0.1:8080/v1",
+                    "http://[::1]:8080/v1"):
+            self.assertEqual(scan_n8n_text(self._workflow(
+                "@n8n/n8n-nodes-langchain.lmChatCustomEndpoint", url),
+                "workflow.json"), [], url)
+        text = self._workflow(
+            "@n8n/n8n-nodes-langchain.lmChatCustomEndpoint",
+            "https://api.provider.example/v1")
+        self.assertEqual(scan_n8n_text(
+            text, "workflow.json",
+            allow_hosts=("provider.example",)), [])
+        # A non-CVE node pointing outside is not this check's business.
+        self.assertEqual(scan_n8n_text(self._workflow(
+            "n8n-nodes-base.httpRequest",
+            "https://api.example.com/v1", "HTTP"), "workflow.json"), [])
+
+    def test_no_n8n_no_false_positive_and_cli(self):
+        self.assertEqual(scan_n8n_text("hello world\n", "notes.txt"), [])
+        with tempfile.TemporaryDirectory() as tmp:
+            f = scan_n8n_project(tmp)
+            self.assertEqual([x.rule for x in f], ["n8n-config-not-found"])
+            self.assertEqual(f[0].severity, "info")
+            result = run_audit(n8n_dirs=[tmp], check_env=False,
+                               listeners=[])
+            self.assertEqual(result.verdict, "OK")
+            self.assertEqual(result.exit_code(), 0)
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            code = main(["scan", "--no-sockets", "--no-env",
+                         "--n8n-version", "3.8.0", "--lang", "zh"])
+        self.assertEqual(code, 2)
+        self.assertIn("CVE-2026-159204", buf.getvalue())
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            code = main(["scan", "--no-sockets", "--no-env",
+                         "--n8n-version", "3.8.1"])
+        self.assertEqual(code, 0)
 
 
 if __name__ == "__main__":

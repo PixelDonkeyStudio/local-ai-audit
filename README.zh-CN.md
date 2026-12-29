@@ -78,6 +78,7 @@ LM Studio 这些服务大多**没有内置鉴权**——绑在 `127.0.0.1` 上�
 
 - **Open WebUI CVE-2026-154786 + CVE-2026-154691**
   （`--open-webui-dir`，可重复，加 `--open-webui-version`）——
+local-ai-audit scan --n8n-dir ./project          # n8n CVE-2026-159204，修复版 2.50.19/3.7.5/3.8.1
   本地聊天界面连着终端：>=0.13.0 <0.13.5 且 Tool Servers 开启、
   配了终端服务器连接时，Browser 标签页预览的页面能逃出预览路径、
   用连接密钥在终端主机上跑命令（CVSS v3.1 9.6；0.13.5 修复；
@@ -89,6 +90,18 @@ LM Studio 这些服务大多**没有内置鉴权**——绑在 `127.0.0.1` 上�
   存在性（值绝不打印）。警告全文：
   [advisories/CVE-2026-154786.zh-CN.md](advisories/CVE-2026-154786.zh-CN.md)
 
+
+- **n8n CVE-2026-159204**（`--n8n-dir`，可重复，加
+  `--n8n-version` 和 `--n8n-allow-host`）——自定义 endpoint 会
+  继承宿主密钥：>=2.22.0 <2.50.19、>=3.0.0 <3.7.5 和 3.8.0 上，
+  NVIDIA / Azure AI Foundry / Custom Endpoint / Custom Model
+  Endpoint 节点会把宿主 `OPENAI_CUSTOM_HEADERS` 密钥发往工作流
+  作者填的任意 base URL（CVSS v4 7.1；修复版 2.50.19 / 3.7.5 /
+  3.8.1）。标记受影响版本钉、env/compose 文件里
+  `OPENAI_CUSTOM_HEADERS` 是否存在（值绝不打印）、工作流 JSON
+  里这些节点指向的外部 base URL host（回环默认放行，服务商用
+  `--n8n-allow-host` 加白）。警告全文：
+  [advisories/CVE-2026-159204.zh-CN.md](advisories/CVE-2026-159204.zh-CN.md)
 
 纯 Python 标准库。输出支持英文/中文（`--lang zh`），人类可读或
 `--json` 给 CI/agent 用。

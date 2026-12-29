@@ -16,6 +16,7 @@ import re
 import socket
 import subprocess
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -2133,6 +2134,353 @@ def scan_open_webui_project(path, version=None):
 # --------------------------------------------------------------------------
 
 # --------------------------------------------------------------------------
+# n8n CVE-2026-159204 check (read-only)
+# --------------------------------------------------------------------------
+# Published 2026-12-24, CVSS v4 7.1, CWE-201: four LangChain nodes
+# (NVIDIA, Azure AI Foundry, Custom Endpoint, Custom Model Endpoint)
+# skip the withoutHostEnvHeaders / getOpenAiClientIdentity guards, so
+# an authenticated user who can create credentials and run workflows
+# can point the base URL at a server they control and receive the
+# host's OPENAI_CUSTOM_HEADERS secrets plus OpenAI organization and
+# project identifiers. Affected: >=2.22.0 <2.50.19, >=3.0.0 <3.7.5,
+# and 3.8.0; fixed in 2.50.19 / 3.7.5 / 3.8.1. A single-user local
+# instance where only trusted people can build workflows is much
+# lower risk. This check reads only files you point at: version pins,
+# whether OPENAI_CUSTOM_HEADERS is set (presence and location only --
+# the value is never printed), and workflow-JSON base URLs on the
+# four node types (evidence is scheme://host only; path, query and
+# any embedded credentials are redacted). Endpoint hosts are allowed
+# by default only on loopback; pass --n8n-allow-host for your real
+# provider (a listed host also allows its subdomains).
+
+_N8N_FILES = (
+    "package.json", "package-lock.json",
+    "docker-compose.yml", "docker-compose.yaml", "compose.yml",
+    "compose.yaml", ".env", ".env.local",
+    ".env.production", ".env.development",
+)
+_N8N_PIN = re.compile(
+    r"(?<![\w-])n8n(?![\w-])[\"']?\s*(?:@|:|=)\s*[\"']?[\^~>=< ]*v?"
+    r"(\d+\.\d+\.\d+)", re.IGNORECASE)
+_N8N_UNPINNED = re.compile(
+    r"(?<![\w-])n8n(?![\w-])[\"']?\s*(?:@|:|=)\s*[\"']?"
+    r"(latest|next|stable)\b", re.IGNORECASE)
+_N8N_HEADERS = re.compile(r"\bOPENAI_CUSTOM_HEADERS\b")
+_N8N_HEADERS_EMPTY = re.compile(
+    r"OPENAI_CUSTOM_HEADERS[\"']?\s*[:=]\s*([\"']{2})?\s*,?\s*(#.*)?$")
+# Normalized (lowercase, alphanumerics only) markers for the four
+# node types named in the CVE, matched against node type + name so
+# both "@n8n/n8n-nodes-langchain.lmChatNvidia" and a node renamed
+# "Custom Model Endpoint" are caught.
+_N8N_NODE_MARKERS = ("nvidia", "azureopenai", "aifoundry",
+                     "customendpoint", "custommodelendpoint")
+_N8N_URL_KEYS = ("baseurl",)  # narrowed per cross-review: url/endpoint/host caught webhooks
+
+
+def _n8n_affected(v: tuple[int, int, int]) -> bool:
+    return ((2, 22, 0) <= v < (2, 50, 19)
+            or (3, 0, 0) <= v < (3, 7, 5)
+            or (3, 8, 0) <= v < (3, 8, 1))
+
+
+def _n8n_version_finding(version, evidence):
+    v = _parse_version(version)
+    if v is None or not _n8n_affected(v):
+        return None
+    return Finding(
+        rule="n8n-cve-2026-159204", severity="high", category="version",
+        service="n8n", evidence=evidence,
+        message_en=(f"n8n {version} is in an affected range for "
+                    "CVE-2026-159204 (CVSS v4 7.1): >=2.22.0 <2.50.19, "
+                    ">=3.0.0 <3.7.5, or only 3.8.0 on the 3.8 line. The NVIDIA, Azure AI "
+                    "Foundry, Custom Endpoint and Custom Model "
+                    "Endpoint nodes skip the host-header guards, so "
+                    "an authenticated user who can create credentials "
+                    "and run workflows can point the base URL at their "
+                    "own server and collect the host's "
+                    "OPENAI_CUSTOM_HEADERS secrets and OpenAI "
+                    "organization/project identifiers. Your custom "
+                    "endpoint inherits your host secrets. A "
+                    "single-user local instance with only trusted "
+                    "workflow builders is much lower risk."),
+        message_zh=(f"n8n {version} 落在 CVE-2026-159204（CVSS v4 7.1）"
+                    "的受影响范围内：>=2.22.0 <2.50.19、>=3.0.0 "
+                    "<3.7.5，或 3.8 线仅 3.8.0。NVIDIA、Azure AI Foundry、"
+                    "Custom Endpoint、Custom Model Endpoint 四个节点"
+                    "绕过了宿主 header 防护；能建凭证、跑工作流的已"
+                    "认证用户把 base URL 指向自己的服务器，就能拿到"
+                    "宿主的 OPENAI_CUSTOM_HEADERS 密钥和 OpenAI "
+                    "组织/项目标识。自定义 endpoint 会继承宿主密钥。"
+                    "单人本地、只有可信的人能建工作流时，风险低得多。"),
+        fix_en=("Upgrade n8n to 2.50.19, 3.7.5 or 3.8.1 (whichever "
+                "line you are on). If anyone not fully trusted could "
+                "create credentials or workflows, rotate the secrets "
+                "in OPENAI_CUSTOM_HEADERS, and restrict who can "
+                "create credentials and workflows until upgraded."),
+        fix_zh=("把 n8n 升级到所在分支的修复版 2.50.19 / 3.7.5 / "
+                "3.8.1。如果有不完全信任的人能建凭证或工作流，轮换 "
+                "OPENAI_CUSTOM_HEADERS 里的密钥；升级前先收紧谁能"
+                "建凭证、建工作流。"))
+
+
+def _n8n_normalize(value) -> str:
+    return re.sub(r"[^a-z0-9]", "", str(value).lower())
+
+
+def _n8n_node_label(node: dict) -> str | None:
+    label = str(node.get("type") or node.get("name") or "")
+    haystack = _n8n_normalize(node.get("type", "")) + \
+        _n8n_normalize(node.get("name", ""))
+    if any(marker in haystack for marker in _N8N_NODE_MARKERS):
+        return label or "custom-endpoint node"
+    return None
+
+
+def _n8n_collect_urls(obj, out: list[str]) -> None:
+    if isinstance(obj, dict):
+        for key, value in obj.items():
+            normalized = _n8n_normalize(key)
+            if isinstance(value, str) and (
+                    normalized in _N8N_URL_KEYS
+                    or normalized.endswith("baseurl")):
+                out.append(value)
+            else:
+                _n8n_collect_urls(value, out)
+    elif isinstance(obj, list):
+        for item in obj:
+            _n8n_collect_urls(item, out)
+
+
+def _n8n_endpoint(value: str):
+    """(scheme, host, port) for a base URL, or None. Host only --
+    userinfo, path and query (which may carry tokens) are dropped."""
+    text = value.strip()
+    if not text or "${" in text or "{{" in text or text.startswith("="):
+        return None  # empty, env reference, or n8n expression
+    try:
+        parsed = urllib.parse.urlparse(
+            text if "://" in text else "//" + text)
+        host, port = parsed.hostname, parsed.port
+    except ValueError:
+        return None
+    if not host:
+        return None
+    return (parsed.scheme or "https").lower(), host.lower(), port
+
+
+def _n8n_host_allowed(host: str, allow_hosts) -> bool:
+    if _is_loopback_host(host):
+        return True
+    return any(host == allowed or host.endswith("." + allowed)
+               for allowed in allow_hosts)
+
+
+def _n8n_workflow_findings(data, source, allow_hosts) -> list[Finding]:
+    findings, seen = [], set()
+
+    def visit(obj):
+        if isinstance(obj, dict):
+            label = _n8n_node_label(obj)
+            if label:
+                urls: list[str] = []
+                _n8n_collect_urls(obj, urls)
+                # Redact at collection: keep only scheme://host[:port],
+                # never hold the raw URL (may embed credentials).
+                endpoints = [e for e in (_n8n_endpoint(u) for u in urls)
+                             if e]
+                for endpoint in endpoints:
+                    if not endpoint:
+                        continue
+                    scheme, host, port = endpoint
+                    if _n8n_host_allowed(host, allow_hosts):
+                        continue
+                    authority = f"{scheme}://{host}" + \
+                        (f":{port}" if port else "")
+                    key = (label, authority)
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    findings.append(Finding(
+                        rule="n8n-external-custom-endpoint",
+                        severity="medium", category="config",
+                        service="n8n",
+                        evidence=f"{source}: {label} -> {authority} "
+                                 "(path/query/credentials redacted)",
+                        message_en=(
+                            f"A {label} node points at external host "
+                            f"{host}. On n8n versions affected by "
+                            "CVE-2026-159204 (>=2.22.0 <2.50.19, "
+                            ">=3.0.0 <3.7.5, 3.8.0) this node type "
+                            "sends the host's OPENAI_CUSTOM_HEADERS "
+                            "secrets and OpenAI organization/project "
+                            "identifiers to that host. If this is your "
+                            "intended provider, allowlist it with "
+                            "--n8n-allow-host; if you do not recognize "
+                            "it, treat the header secrets as exposed."),
+                        message_zh=(
+                            f"一个 {label} 节点指向外部 host {host}。"
+                            "在受 CVE-2026-159204 影响的 n8n 版本"
+                            "（>=2.22.0 <2.50.19、>=3.0.0 <3.7.5、"
+                            "3.8.0）上，这类节点会把宿主的 "
+                            "OPENAI_CUSTOM_HEADERS 密钥和 OpenAI "
+                            "组织/项目标识发到那个 host。如果这是你"
+                            "预期的服务商，用 --n8n-allow-host 加白；"
+                            "如果不认识它，按 header 密钥已泄露处理。"),
+                        fix_en=("Upgrade n8n to 2.50.19 / 3.7.5 / "
+                                "3.8.1, verify every custom-endpoint "
+                                "base URL belongs to a provider you "
+                                "chose, and rotate OPENAI_CUSTOM_HEADERS "
+                                "secrets if an unrecognized host ever "
+                                "received workflow runs."),
+                        fix_zh=("升级 n8n 到 2.50.19 / 3.7.5 / 3.8.1，"
+                                "逐个核对自定义 endpoint 的 base URL "
+                                "都是你自己选的服务商；若陌生 host 跑过"
+                                "工作流，轮换 OPENAI_CUSTOM_HEADERS "
+                                "密钥。")))
+            for value in obj.values():
+                visit(value)
+        elif isinstance(obj, list):
+            for item in obj:
+                visit(item)
+
+    visit(data)
+    return findings
+
+
+def scan_n8n_text(text, source, allow_hosts=()):
+    findings, seen_versions = [], set()
+    for lineno, line in enumerate(text.splitlines(), 1):
+        stripped = line.strip()
+        if not stripped or stripped.startswith(("#", "//", ";")):
+            continue
+        for m in _N8N_PIN.finditer(line):
+            version = m.group(1)
+            if version in seen_versions:
+                continue
+            seen_versions.add(version)
+            f = _n8n_version_finding(
+                version, f"{source}:{lineno}: n8n {version}")
+            if f:
+                findings.append(f)
+        if _N8N_UNPINNED.search(line):
+            findings.append(Finding(
+                rule="n8n-version-unknown", severity="low",
+                category="version", service="n8n",
+                evidence=f"{source}:{lineno}: n8n (unpinned tag, "
+                         "version unknown)",
+                message_en=("n8n is referenced by an unpinned tag, so "
+                            "the installed version is unknown; "
+                            "CVE-2026-159204 affects >=2.22.0 "
+                            "<2.50.19, >=3.0.0 <3.7.5 and 3.8.0."),
+                message_zh=("n8n 用的是未固定 tag，实际版本未知；"
+                            "CVE-2026-159204 影响 >=2.22.0 <2.50.19、"
+                            ">=3.0.0 <3.7.5 和 3.8.0。"),
+                fix_en=("Pin n8n to 2.50.19, 3.7.5 or 3.8.1 or later "
+                        "on your release line instead of a floating "
+                        "tag."),
+                fix_zh=("把 n8n 固定到所在分支的 2.50.19 / 3.7.5 / "
+                        "3.8.1 或更高，不要用浮动 tag。")))
+        if _N8N_HEADERS.search(line) \
+                and not _N8N_HEADERS_EMPTY.search(line):
+            findings.append(Finding(
+                rule="n8n-openai-custom-headers-set", severity="info",
+                category="config", service="n8n",
+                evidence=f"{source}:{lineno}: OPENAI_CUSTOM_HEADERS "
+                         "is set (value not printed)",
+                message_en=("OPENAI_CUSTOM_HEADERS is set here "
+                            "(presence only; the value was not read "
+                            "into this report). These are the host "
+                            "secrets CVE-2026-159204 can leak to a "
+                            "custom-endpoint base URL on affected n8n "
+                            "versions. Presence alone is not a "
+                            "finding of exposure."),
+                message_zh=("这里设置了 OPENAI_CUSTOM_HEADERS（只报"
+                            "存在，值没有读进报告）。这正是 "
+                            "CVE-2026-159204 在受影响 n8n 版本上能漏"
+                            "给自定义 endpoint base URL 的宿主密钥。"
+                            "仅存在不等于已泄露。"),
+                fix_en=("Keep it if your provider needs it; upgrade "
+                        "n8n to 2.50.19 / 3.7.5 / 3.8.1, and rotate "
+                        "these secrets if anyone not fully trusted "
+                        "could create credentials or workflows on an "
+                        "affected version."),
+                fix_zh=("服务商需要就保留；把 n8n 升级到 2.50.19 / "
+                        "3.7.5 / 3.8.1；若受影响版本上曾有不完全"
+                        "信任的人能建凭证或工作流，轮换这些密钥。")))
+    try:
+        data = json.loads(text)
+    except ValueError:
+        data = None
+    if isinstance(data, (dict, list)):
+        findings += _n8n_workflow_findings(data, source, allow_hosts)
+    return findings
+
+
+def scan_n8n_project(path, version=None, allow_hosts=()):
+    base, findings = Path(path), []
+    allowed = tuple(h.strip().lower().lstrip(".")
+                    for h in allow_hosts if h and h.strip())
+    if version:
+        if _parse_version(version) is None:
+            findings.append(Finding(
+                rule="n8n-version-unknown", severity="low",
+                category="version", service="n8n",
+                evidence=f"--n8n-version {version} (unknown)",
+                message_en=(f"Could not parse n8n version "
+                            f"'{version}', so affected status is "
+                            "unknown; CVE-2026-159204 affects "
+                            ">=2.22.0 <2.50.19, >=3.0.0 <3.7.5 and "
+                            "3.8.0, fixed in 2.50.19 / 3.7.5 / 3.8.1."),
+                message_zh=(f"读不懂 n8n 版本 '{version}'，是否受影响"
+                            "未知；CVE-2026-159204 影响 >=2.22.0 "
+                            "<2.50.19、>=3.0.0 <3.7.5 和 3.8.0，"
+                            "修复版 2.50.19 / 3.7.5 / 3.8.1。"),
+                fix_en="Check `n8n --version`, then re-run with it.",
+                fix_zh="看 `n8n --version`，再带版本号重跑。"))
+        else:
+            f = _n8n_version_finding(version, f"--n8n-version {version}")
+            if f:
+                findings.append(f)
+    if base.is_file():
+        targets = [base]
+    elif base.is_dir():
+        targets = [base / n for n in _N8N_FILES] + \
+            sorted(p for p in base.rglob("*.json")
+                   if "node_modules" not in p.parts)
+    else:
+        targets = []
+    seen_any = False
+    for fp in dict.fromkeys(targets):
+        if fp.is_file():
+            seen_any = True
+            findings += scan_n8n_text(
+                fp.read_text(errors="replace"), str(fp),
+                allow_hosts=allowed)
+    if not seen_any and not version:
+        findings.append(Finding(
+            rule="n8n-config-not-found", severity="info",
+            category="config", service="n8n", evidence=str(base),
+            message_en=(f"No package/compose/.env/workflow-JSON file "
+                        f"in {base} — nothing to check, and no n8n "
+                        "assumed. Pass --n8n-version to check a "
+                        "version."),
+            message_zh=(f"{base} 里没找到 package/compose/.env/"
+                        "工作流 JSON 文件——无可查，也不假设装了 n8n。"
+                        "查版本请加 --n8n-version。")))
+    # The same affected pin often appears in package.json and the
+    # lockfile; report each affected version once.
+    deduped, seen = [], set()
+    for f in findings:
+        key = (f.rule, f.message_en) if f.rule in (
+            "n8n-cve-2026-159204", "n8n-openai-custom-headers-set",
+            "n8n-version-unknown") else (f.rule, f.evidence)
+        if key not in seen:
+            seen.add(key)
+            deduped.append(f)
+    return deduped
+
+
+# --------------------------------------------------------------------------
 # Optional loopback probe (off by default)
 # --------------------------------------------------------------------------
 
@@ -2191,6 +2539,9 @@ def run_audit(*, config_paths: list[str] | None = None,
               ggml_rpc_build: str | None = None,
               open_webui_dirs: list[str] | None = None,
               open_webui_version: str | None = None,
+              n8n_dirs: list[str] | None = None,
+              n8n_version: str | None = None,
+              n8n_allow_hosts: list[str] | None = None,
               all_ports: bool = False, probe: bool = False,
               check_env: bool = True, check_sockets: bool = True,
               env: dict[str, str] | None = None,
@@ -2280,6 +2631,17 @@ def run_audit(*, config_paths: list[str] | None = None,
     if open_webui_version and not open_webui_dirs:
         findings += scan_open_webui_project(
             "", version=open_webui_version)
+    for path in n8n_dirs or []:
+        try:
+            findings += scan_n8n_project(
+                path, version=n8n_version,
+                allow_hosts=n8n_allow_hosts or ())
+        except OSError as exc:
+            incomplete = True
+            reason = f"cannot read n8n project {path}: {exc.strerror or exc}"
+    if n8n_version and not n8n_dirs:
+        findings += scan_n8n_project("", version=n8n_version,
+                                     allow_hosts=n8n_allow_hosts or ())
 
     if envkit_version and not envkit_dirs:
         findings += scan_envkit_project(".", version=envkit_version)[:1] \

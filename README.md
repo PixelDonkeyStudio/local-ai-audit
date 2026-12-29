@@ -100,6 +100,19 @@ It checks, without changing anything:
   [advisories/CVE-2026-154786.md](advisories/CVE-2026-154786.md)
 
 
+- **n8n CVE-2026-159204** (`--n8n-dir`, repeatable, plus
+  `--n8n-version` and `--n8n-allow-host`) — your custom endpoint
+  inherits your host secrets: on >=2.22.0 <2.50.19, >=3.0.0 <3.7.5
+  and only 3.8.0 on the 3.8 line, the NVIDIA / Azure AI Foundry / Custom Endpoint /
+  Custom Model Endpoint nodes send host `OPENAI_CUSTOM_HEADERS`
+  secrets to whatever base URL a workflow author sets (CVSS v4
+  7.1; fixed in 2.50.19 / 3.7.5 / 3.8.1). Flags affected pins,
+  `OPENAI_CUSTOM_HEADERS` presence in env/compose files (value
+  never printed), and external base-URL hosts on those nodes in
+  workflow JSON (loopback allowed by default, `--n8n-allow-host`
+  for your provider). Advisory:
+  [advisories/CVE-2026-159204.md](advisories/CVE-2026-159204.md)
+
 Pure Python standard library. Output in English or Chinese (`--lang zh`),
 human-readable or `--json` for CI/agents.
 
@@ -128,6 +141,7 @@ local-ai-audit scan --mcp-shell-dir ./project    # mcp-shell-server CVE-2026-857
 local-ai-audit scan --fastmcp-dir ./project      # FastMCP 2026-12-22 advisories, fixed 3.4.17/4.2.11
 local-ai-audit scan --ggml-rpc-build b13638      # llama.cpp ggml-rpc CVE-2026-158483, through b13638
 local-ai-audit scan --open-webui-dir ./project   # Open WebUI CVE-2026-154786/154691, fixed 0.13.5/0.12.4
+local-ai-audit scan --n8n-dir ./project          # n8n CVE-2026-159204, fixed 2.50.19/3.7.5/3.8.1
 ```
 
 Example:

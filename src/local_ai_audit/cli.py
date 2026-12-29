@@ -131,6 +131,24 @@ def build_parser() -> argparse.ArgumentParser:
                        help="your installed Open WebUI version, e.g. "
                             "0.13.4; >=0.6.16 <0.12.4 and >=0.13.0 "
                             "<0.13.5 are flagged for the two CVEs")
+        p.add_argument("--n8n-dir", action="append", default=[],
+                       metavar="PATH",
+                       help="folder (or package/compose/.env/workflow-"
+                            "JSON file) to check read-only for n8n "
+                            "CVE-2026-159204: affected version pins, "
+                            "OPENAI_CUSTOM_HEADERS presence (value "
+                            "never printed), and external base URLs on "
+                            "NVIDIA/Azure AI Foundry/Custom Endpoint/"
+                            "Custom Model Endpoint nodes (repeatable)")
+        p.add_argument("--n8n-version", default=None, metavar="VERSION",
+                       help="your installed n8n version, e.g. 3.8.0; "
+                            ">=2.22.0 <2.50.19, >=3.0.0 <3.7.5 and "
+                            "3.8.0 are flagged")
+        p.add_argument("--n8n-allow-host", action="append", default=[],
+                       metavar="HOST",
+                       help="custom-endpoint host you intended (your "
+                            "provider); also allows its subdomains. "
+                            "Loopback is always allowed (repeatable)")
         p.add_argument("--all-ports", action="store_true",
                        help="also report exposed ports that are not known "
                             "local-AI services")
@@ -162,6 +180,9 @@ def main(argv: list[str] | None = None) -> int:
         ggml_rpc_build=args.ggml_rpc_build,
         open_webui_dirs=args.open_webui_dir,
         open_webui_version=args.open_webui_version,
+        n8n_dirs=args.n8n_dir,
+        n8n_version=args.n8n_version,
+        n8n_allow_hosts=args.n8n_allow_host,
         all_ports=args.all_ports,
         probe=args.probe,
         check_env=not args.no_env,
